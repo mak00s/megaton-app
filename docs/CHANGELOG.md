@@ -2,7 +2,13 @@
 
 Only user-impacting changes are listed here (feature additions, bug fixes, and behavior/spec changes). Minor wording edits are omitted.
 
-## Unreleased
+## 0.48.0 - 2026-11-23
+
+- Require Megaton >=2.9.0 and support external-account/WIF files in the explicit
+  GA4 credential builder with unchanged caller scopes and eager core refresh.
+- GA4/GSC routing accepts a directly named WIF file from MEGATON_CREDS_PATH, or
+  GOOGLE_APPLICATION_CREDENTIALS when MEGATON_CREDS_PATH is unset. Existing
+  directory and store scans continue to collect only service-account keys.
 
 - `gtm_review auth --port PORT --no-browser` prints the consent URL instead of
   opening a browser and waits on a fixed loopback port, so consent can be relayed

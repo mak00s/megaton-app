@@ -109,11 +109,17 @@ def build_service_account_credentials(
     credentials_path: str | Path,
     *,
     scopes: list[str],
-) -> service_account.Credentials:
-    return service_account.Credentials.from_service_account_file(
-        str(Path(credentials_path).expanduser().resolve()),
-        scopes=scopes,
+) -> BaseCredentials:
+    """Load a key or explicit WIF config with the caller's scopes unchanged."""
+    from megaton.auth.google_auth import (
+        get_credential_type_from_file,
+        load_service_account_credentials_from_file,
     )
+
+    path = str(Path(credentials_path).expanduser().resolve())
+    if get_credential_type_from_file(path) == "external_account":
+        return load_service_account_credentials_from_file(path, scopes)
+    return service_account.Credentials.from_service_account_file(path, scopes=scopes)
 
 
 def build_service_account_service(

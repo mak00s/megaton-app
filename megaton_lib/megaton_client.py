@@ -521,7 +521,7 @@ def query_ga4_with_credentials(
 ) -> pd.DataFrame:
     """Run a GA4 Data API report with an explicitly selected credential.
 
-    Explicitly pass a service-account file or a stored user account (not both).
+    Explicitly pass a service-account/WIF file or a stored user account (not both).
     User credentials are read from CredentialStore without interactive login;
     the returned identity must match the selected account. This bypasses
     Analytics Admin API discovery. It uses

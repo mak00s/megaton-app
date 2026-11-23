@@ -2275,6 +2275,20 @@ bq.dataset.tables              # ['table1', 'table2']
 
 **GA4 / GSC (via Megaton):**
 
+Since 0.48.0 (Megaton >=2.9.0), a direct `external_account`/WIF file in
+`MEGATON_CREDS_PATH` is selected alone. If that variable is unset, a direct WIF
+file in `GOOGLE_APPLICATION_CREDENTIALS` is selected alone instead. This supports
+`google-github-actions/auth@v3` with `workload_identity_provider` and
+`service_account`; do not copy its temporary credential file into a key directory.
+Directories and store fallback still scan only service-account keys. Other ADC
+file types and unreadable ADC paths do not change discovery. An explicit
+`MEGATON_CREDS_PATH` file/directory/store selector keeps precedence.
+`query_ga4_with_credentials(credentials_path=...)` also accepts WIF files.
+The shared credential builder delegates WIF loading/refresh to Megaton with the
+caller's scopes; failed WIF authentication stops without switching credentials.
+After environment changes, call `reset_registry()` before using cached clients.
+
+
 `get_ga4(property_id)` / `get_gsc(site_url)` auto-select credentials:
 Explicit `MEGATON_CREDS_PATH=store:<sa-name>` resolves exactly one named store
 key before these file/directory rules; missing names fail without fallback.

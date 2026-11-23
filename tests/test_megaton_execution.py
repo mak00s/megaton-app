@@ -21,15 +21,16 @@ def _reset_registry():
 
 
 class TestMegatonExecution(unittest.TestCase):
-    def test_dependency_requires_public_worksheet_accessor_core(self):
+    def test_dependency_requires_keyless_auth_core(self):
         config = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
         from packaging.requirements import Requirement
 
         requirement = next(Requirement(item) for item in config["project"]["dependencies"]
                            if Requirement(item).name == "megaton")
-        # mg.gs.sheet.worksheet (used by megaton_lib.sheets) arrives in 2.7.0.
+        # WIF support and eager refresh arrive in the 2.9.0 core.
         self.assertNotIn("2.6.2", requirement.specifier)
-        self.assertIn("2.7.0", requirement.specifier)
+        self.assertNotIn("2.8.0", requirement.specifier)
+        self.assertIn("2.9.0", requirement.specifier)
 
     def setUp(self):
         _reset_registry()

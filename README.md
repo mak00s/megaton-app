@@ -48,8 +48,8 @@ Unlike MCP-based integrations, this file-based approach requires no server setup
 
 ## Setup
 
-The completeness-aware query path requires Megaton >=2.5.0, installed as a
-dependency. Incomplete or unverifiable GA4/GSC results are rejected by default;
+Megaton >=2.9.0 is installed as a dependency, including keyless WIF authentication.
+Incomplete or unverifiable GA4/GSC results are rejected by default;
 intentional partial extracts require `allow_incomplete=True`. See
 [query completeness](docs/USAGE.md#query-completeness).
 

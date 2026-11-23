@@ -162,18 +162,37 @@ def _tip_repo_keys(paths: list[str], directory: Path) -> None:
     print(f"[megaton-app] hint: {message} (silence with MEGATON_HINTS=0)", file=sys.stderr)
 
 
+def _explicit_external_account_path(env_var: str) -> str | None:
+    """Select only explicitly named WIF files; never broaden directory discovery."""
+    value = os.getenv(env_var, "").strip()
+    if not value and env_var == DEFAULT_ENV_VAR:
+        value = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    if not value or value.startswith(STORE_PREFIX):
+        return None
+    path = Path(value).expanduser()
+    if path.is_file():
+        payload = _load_json_if_possible(path)
+        if payload and payload.get("type") == "external_account":
+            return str(path)
+    return None
+
+
 def resolve_service_account_path(
     env_var: str = DEFAULT_ENV_VAR,
     default_dir: Path | str = DEFAULT_CREDS_DIR,
 ) -> str:
-    """Resolve one Google service account JSON path.
+    """Resolve one Google service-account key or explicitly selected WIF file.
 
     Resolution order:
     1) If env_var is set:
-       - file path: must be a service-account JSON
+       - file path: must be a service-account key or external-account JSON
        - directory path: must contain exactly one service-account JSON
-    2) Fallback to default_dir, which must contain exactly one service-account JSON
+    2) Direct WIF file in GOOGLE_APPLICATION_CREDENTIALS when the default env_var is unset
+    3) Fallback to default_dir, which must contain exactly one service-account key
     """
+    external_path = _explicit_external_account_path(env_var)
+    if external_path is not None:
+        return external_path
     env_value = os.getenv(env_var, "").strip()
     if env_value.startswith(STORE_PREFIX):
         return store_service_account_path(env_value[len(STORE_PREFIX):])
@@ -197,8 +216,10 @@ def list_service_account_paths(
     env_var: str = DEFAULT_ENV_VAR,
     default_dir: Path | str = DEFAULT_CREDS_DIR,
 ) -> list[str]:
-    """Return all valid Google service-account JSON file paths.
+    """Return service-account keys, or one explicitly selected external-account file.
 
+    A direct WIF file in ``env_var`` (or GOOGLE_APPLICATION_CREDENTIALS when
+    the default env_var is unset) is selected alone; WIF configs are not scanned.
     Resolution order: ``env_var`` (file or directory); otherwise the default
     ``credentials/`` directory. Only when no such directory exists at all (and
     the default directory is in use) does discovery fall back to the megaton
@@ -206,6 +227,9 @@ def list_service_account_paths(
     machine set up with ``megaton auth import --sa`` needs no per-repository
     key copies, while an existing credentials/ directory keeps full control.
     """
+    external_path = _explicit_external_account_path(env_var)
+    if external_path is not None:
+        return [external_path]
     paths = _list_matching_json_paths(
         env_var=env_var,
         default_dir=default_dir,

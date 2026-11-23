@@ -1264,3 +1264,21 @@ update the consumer; never change
 collection settings or publish tag-manager libraries as part of this package
 rollout. Existing OAuth callers retain their default caching behavior;
 `token_cache_file=None` explicitly disables filesystem token caching.
+
+
+## Keyless GA4/GSC authentication (0.48.0)
+
+Requires Megaton >=2.9.0. In GitHub Actions, use `google-github-actions/auth@v3`
+with `workload_identity_provider` and `service_account` after checkout, and grant
+`permissions: {contents: read, id-token: write}`. Its exported
+`GOOGLE_APPLICATION_CREDENTIALS` can point directly to the temporary
+`external_account` file. Alternatively set `MEGATON_CREDS_PATH` to that file;
+that variable retains precedence over ADC, including when it names a directory.
+
+`get_megaton`, `get_ga4`, and `get_gsc` then use that explicit WIF candidate through
+the existing resource registry. `query_ga4_with_credentials(credentials_path=...)`
+uses the same file directly without Analytics Admin discovery. API resource
+permissions still need to be granted to the impersonated service account.
+WIF refresh failures stop; no alternative credential is silently selected.
+Directory discovery continues to collect only service-account keys. Do not copy
+an ephemeral Actions file into a persistent credential directory.
