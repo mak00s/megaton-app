@@ -1,4 +1,5 @@
 from copy import deepcopy
+from dataclasses import replace
 from datetime import date
 import json
 from types import SimpleNamespace
@@ -375,3 +376,89 @@ def test_month_rows_in_another_order_are_accepted():
     data = source(policy)
     data["rows"].extend(reversed(rows(policy, date(2026, 11, 2))))
     assert log.plan_monthly(data, date(2026, 11, 2), policy)["action"] == "skip"
+
+
+@pytest.mark.parametrize(("column", "unreadable"), [
+    (0, {}),
+    (0, cell("private invalid date")),
+    (2, cell("2026-11-02T00:00:00")),
+    (2, cell(46328.5)),
+    (2, {"userEnteredValue": {"numberValue": 46328},
+         "effectiveFormat": {"numberFormat": {"type": "DATE_TIME"}}}),
+])
+def test_manual_rows_skip_invalid_dates_and_use_first_exemplar(column, unreadable, caplog):
+    policy = replace(spec(), allow_manual_rows=True)
+    day = date(2026, 11, 2)
+    malformed, additional = rows(policy, day), rows(policy, day)
+    malformed[0][column] = unreadable
+    additional[0][4:6] = [cell(2), cell(70000)]
+    additional[0][2] = cell("2026-11-02", {"textFormat": {"bold": True}})
+    data = source(policy)
+    data["rows"][1:1] = [malformed[0], additional[0]]
+
+    plan = log.plan_monthly(data, day, policy)
+
+    assert plan["action"] == "append"
+    assert plan["rows"] == [7]
+    assert log.values(plan["cells"][0]["values"])[4:] == [1, 60000]
+    assert plan["cells"][0]["values"][2]["userEnteredFormat"] == {
+        "textFormat": {"bold": True},
+        "numberFormat": {"type": "DATE", "pattern": "m/d"},
+    }
+    assert caplog.messages == ["Ignoring invalid work-log date at row 2"]
+
+
+def test_manual_rows_append_once_and_verify_receipt(monkeypatch, tmp_path):
+    policy = replace(spec(), allow_manual_rows=True)
+    day = date(2026, 11, 2)
+    data = source(policy)
+    invalid = rows(policy, day)[0]
+    invalid[2] = cell("private invalid date")
+    additional = rows(policy, day)[0]
+    additional[4] = cell(2)
+    data["rows"].extend([invalid, additional])
+    monkeypatch.setattr(log, "snapshot", lambda *_: deepcopy(data))
+    calls = []
+    receipt = tmp_path / "receipt.json"
+
+    def write(book, requests, *, retry):
+        assert retry is False
+        assert json.loads(receipt.read_text())["status"] == "pending"
+        calls.append(requests)
+        data["rows"].extend(r["values"] for r in requests[0]["appendCells"]["rows"])
+
+    monkeypatch.setattr(log, "batch_update_spreadsheet", write)
+    book = SimpleNamespace(id="book")
+    assert log.record_monthly(book, day, policy)["action"] == "append"
+    appended = log.record_monthly(book, day, policy, apply=True, receipt_path=receipt)
+    assert appended["action"] == "appended" and appended["rows"] == [7]
+    retry = log.record_monthly(book, date(2026, 11, 3), policy, apply=True, receipt_path=receipt)
+    assert retry["action"] == "skip" and retry["rows"] == [7]
+    assert len(calls) == 1 and json.loads(receipt.read_text())["status"] == "verified"
+
+
+def test_manual_rows_keep_first_exact_duplicate_and_warn_with_row_numbers(caplog):
+    policy = replace(spec(), allow_manual_rows=True)
+    data = source(policy)
+    data["rows"].extend(rows(policy, date(2026, 11, 2)) + rows(policy, date(2026, 11, 4)))
+
+    plan = log.plan_monthly(data, date(2026, 11, 5), policy)
+
+    assert plan["action"] == "skip"
+    assert plan["rows"] == [5]
+    assert plan["work_date"] == "2026-11-02"
+    assert caplog.messages == ["Multiple matching monthly work-log rows: 5, 6"]
+
+
+def test_manual_rows_report_exemplar_errors_without_cell_values(caplog):
+    policy = replace(spec(), allow_manual_rows=True)
+    data = source(policy)
+    data["rows"][1][0] = cell("private invalid date")
+    with pytest.raises(ValueError, match="rows 2 and later"):
+        log.plan_monthly(data, date(2026, 11, 2), policy)
+    assert caplog.messages == ["Ignoring invalid work-log date at row 2"]
+
+    data = source(policy)
+    data["rows"][1][1]["dataValidation"] = {"private": "value"}
+    with pytest.raises(ValueError, match="exemplar at row 2"):
+        log.plan_monthly(data, date(2026, 11, 2), policy)

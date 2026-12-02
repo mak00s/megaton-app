@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import tempfile
@@ -18,6 +19,8 @@ from .sheets import batch_update_spreadsheet
 
 EPOCH = date(1899, 12, 30)
 CELL_FIELDS = "userEnteredValue,effectiveValue,userEnteredFormat,dataValidation,chipRuns"
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -28,6 +31,7 @@ class MonthlyWorkLog:
     items: tuple[tuple[str, float | None, float | None], ...]
     bill_month: bool = True
     format_item_aliases: tuple[tuple[str, str], ...] = ()
+    allow_manual_rows: bool = False
 
     def __post_init__(self):
         if len(self.headers) != 6 or not self.items or len({i[0] for i in self.items}) != len(self.items):
@@ -36,6 +40,11 @@ class MonthlyWorkLog:
                 or any(target not in {i[0] for i in self.items} or not source
                        for target, source in self.format_item_aliases)):
             raise ValueError("Format aliases must map unique configured items to historical labels")
+
+        if self.allow_manual_rows and (
+            not self.bill_month or len(self.items) != 1 or self.format_item_aliases
+        ):
+            raise ValueError("Manual rows require a single item with a billing month and no format aliases")
 
 
 def value(cell):
@@ -59,6 +68,8 @@ def values(row):
 def snapshot(book, spec, *, cell_fields=CELL_FIELDS, min_columns=6):
     """Read a monthly spec or an explicit worksheet title, preserving row offsets."""
     tab = spec if isinstance(spec, str) else spec.tab
+    if isinstance(spec, MonthlyWorkLog) and spec.allow_manual_rows:
+        cell_fields += ",effectiveFormat(numberFormat)"
     matches = [s for s in book.fetch_sheet_metadata()["sheets"] if s["properties"]["title"] == tab]
     if len(matches) != 1 or matches[0].get("tables") or matches[0].get("merges"):
         raise ValueError("Work log must be one ordinary unmerged worksheet")
@@ -85,11 +96,52 @@ def snapshot(book, spec, *, cell_fields=CELL_FIELDS, min_columns=6):
     return {"sheet_id": props["sheetId"], "row_count": height, "rows": rows}
 
 
+def _manual_row_date(cell):
+    fmt = cell.get("effectiveFormat") or cell.get("userEnteredFormat", {})
+    if fmt.get("numberFormat", {}).get("type") in {"TIME", "DATE_TIME"}:
+        raise ValueError("Expected a date without a time")
+    return cell_date(cell)
+
+
+def _plan_with_manual_rows(rows, work_date, month, spec):
+    """Reuse the first dated row's format; identify the scheduled row by its fixed charge."""
+    label, hours, amount = spec.items[0]
+    exemplar = None
+    current = []
+    for number, row in enumerate(rows[1:], start=2):
+        v = values(row)
+        if v[1] != spec.customer or v[3] != label:
+            continue
+        try:
+            row_month = _manual_row_date(row[0]).replace(day=1)
+            day = _manual_row_date(row[2])
+        except (ValueError, OverflowError):
+            logger.warning("Ignoring invalid work-log date at row %d", number)
+            continue
+        if exemplar is None:
+            exemplar = (number, row)
+        # Hours and amount distinguish the scheduled entry from additional work.
+        if row_month == month and (v[4], v[5]) == (hours, amount):
+            current.append((number, day))
+    if current:
+        if len(current) > 1:
+            logger.warning("Multiple matching monthly work-log rows: %s",
+                           ", ".join(str(number) for number, _ in current))
+        number, day = current[0]
+        return {"action": "skip", "month": month.isoformat(), "work_date": day.isoformat(),
+                "rows": [number], "verified": True}
+    if exemplar is None:
+        raise ValueError("No dated work-log format exemplar in rows 2 and later")
+    return _append_plan(rows, work_date, month, spec, {label: exemplar})
+
+
 def plan_monthly(snapshot, work_date, spec):
     rows = snapshot["rows"]
     if not rows or values(rows[0]) != list(spec.headers):
-        raise ValueError("Unexpected work-log A:F headers")
+        raise ValueError("Unexpected work-log A:F headers at row 1")
     month = work_date.replace(day=1)
+    if spec.allow_manual_rows:
+        return _plan_with_manual_rows(rows, work_date, month, spec)
     expected = {label: (hours, amount) for label, hours, amount in spec.items}
     current, exemplars = [], {}
     for index, row in enumerate(rows[1:], start=1):
@@ -101,18 +153,18 @@ def plan_monthly(snapshot, work_date, spec):
         if row_month == month:
             current.append((index, row))
         elif (v[4], v[5]) == expected[v[3]]:
-            exemplars[v[3]] = row
+            exemplars[v[3]] = (index + 1, row)
     # An explicitly approved label rename can reuse historical native formats.
     # It never changes existing rows or treats the old label as a current item.
     for target, source in spec.format_item_aliases:
         if target in exemplars:
             continue
-        for row in rows[1:]:
+        for number, row in enumerate(rows[1:], start=2):
             v = values(row)
             if (v[1] == spec.customer and v[3] == source
                     and (v[4], v[5]) == expected[target]
                     and cell_date(row[0] if spec.bill_month else row[2]).replace(day=1) < month):
-                exemplars[target] = row
+                exemplars[target] = (number, row)
     if current:
         if len(current) != len(spec.items) or sorted(values(r)[3] for _, r in current) != sorted(expected):
             raise ValueError("Partial or duplicate monthly work-log rows; inspect without appending")
@@ -127,11 +179,16 @@ def plan_monthly(snapshot, work_date, spec):
                 "rows": [i + 1 for i, _ in current], "verified": True}
     if set(exemplars) != set(expected):
         raise ValueError("Matching historical work-log format exemplars are required")
+    return _append_plan(rows, work_date, month, spec, exemplars)
+
+
+def _append_plan(rows, work_date, month, spec, exemplars):
     cells = []
     for label, hours, amount in spec.items:
-        exemplar = (exemplars[label] + [{}] * 6)[:6]
+        number, template_row = exemplars[label]
+        exemplar = six_cells(template_row)
         if any(c.get("dataValidation") or c.get("chipRuns") for c in exemplar):
-            raise ValueError("Work-log exemplar has unsupported validation/chips")
+            raise ValueError(f"Work-log exemplar at row {number} has unsupported validation/chips")
         row = []
         raw_values = [(month - EPOCH).days if spec.bill_month else None, spec.customer,
                       (work_date - EPOCH).days, label, hours, amount]
@@ -140,6 +197,13 @@ def plan_monthly(snapshot, work_date, spec):
             if raw is not None:
                 cell["userEnteredValue"] = {"stringValue" if isinstance(raw, str) else "numberValue": raw}
             row.append(cell)
+        if spec.allow_manual_rows:
+            for column, pattern in ((0, "yyyy-mm"), (2, "m/d")):
+                fmt = row[column]["userEnteredFormat"]
+                effective = exemplar[column].get("effectiveFormat", {}).get("numberFormat", {})
+                if fmt.get("numberFormat", {}).get("type") != "DATE":
+                    fmt["numberFormat"] = (deepcopy(effective) if effective.get("type") == "DATE"
+                                           else {"type": "DATE", "pattern": pattern})
         cells.append({"values": row})
     start = max((i for i, row in enumerate(rows) if any(
         c.get("userEnteredValue") or c.get("effectiveValue") for c in row)), default=0) + 1
@@ -191,7 +255,7 @@ def _write_once(book, requests, receipt, binding, plan):
 
 def _stable(state):
     """Snapshot without computed values, so volatile formulas do not look like edits."""
-    return {**state, "rows": [[{k: v for k, v in c.items() if k != "effectiveValue"} for c in row]
+    return {**state, "rows": [[{k: v for k, v in c.items() if k not in ("effectiveValue", "effectiveFormat")} for c in row]
                               for row in state["rows"]]}
 
 
@@ -315,7 +379,7 @@ def record_monthly(book, work_date, spec, *, apply=False, receipt_path=None):
     observed = snapshot(book, spec)
     verified = plan_monthly(observed, work_date, spec)
     if verified["action"] != "skip":
-        raise RuntimeError("Work-log readback failed; inspect without retry")
+        raise RuntimeError(f"Work-log readback failed near row {plan['rows'][0]}; inspect without retry")
     verify_cells(observed, verified["rows"], plan["cells"])
     result = {**verified, "action": "appended", "verified": True}
     persist("verified", {**result, "cells": plan["cells"]})
@@ -340,4 +404,4 @@ def verify_cells(observed, row_numbers, wanted_rows):
     for number, wanted in zip(row_numbers, wanted_rows):
         for cell, expected in zip(six_cells(observed["rows"][number - 1]), six_cells(wanted["values"])):
             if any(cell.get(k, {}) != expected.get(k, {}) for k in ("userEnteredValue", "userEnteredFormat")):
-                raise RuntimeError("Work-log values/format readback differs; inspect without retry")
+                raise RuntimeError(f"Work-log values/format readback differs at row {number}; inspect without retry")
