@@ -8,12 +8,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
 import time
 import unicodedata
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -52,6 +54,53 @@ def _validate_upload(path: Path, existing_policy: str) -> None:
         raise BoxAPIError("invalid_existing_policy")
     if not path.is_file() or path.stat().st_size > 50 * 1024 * 1024:
         raise BoxAPIError("upload_file_missing_or_over_50mib")
+
+
+def _validate_link_options(kind: str, access: str, min_valid_for_seconds: int) -> None:
+    if kind not in {"file", "folder"}:
+        raise BoxAPIError("invalid_item_type")
+    if access not in {"invited", "company", "open"}:
+        raise BoxAPIError("invalid_shared_link_options")
+    if type(min_valid_for_seconds) is not int or min_valid_for_seconds < 0:
+        raise BoxAPIError("invalid_min_valid_for_seconds")
+    try:
+        datetime.fromtimestamp(math.ceil(time.time() + min_valid_for_seconds), timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        raise BoxAPIError("invalid_min_valid_for_seconds") from None
+
+
+def _link_snapshot(item: dict, access: str, minimum: int) -> dict:
+    link = item.get("shared_link")
+    result = dict(url=None, access=None, effective_access=None, unshared_at=None,
+                  valid=False, reason="missing", remaining_seconds=None, permissions={})
+    if "shared_link" not in item:
+        return {**result, "reason": "invalid_metadata"}
+    if link is None:
+        return result
+    if not isinstance(link, dict):
+        return {**result, "reason": "invalid_metadata"}
+    result.update({key: link.get(key) for key in ("url", "access", "effective_access", "unshared_at")})
+    result["permissions"] = link.get("permissions", {})
+    if not isinstance(result["permissions"], dict):
+        return {**result, "reason": "invalid_metadata"}
+    if not isinstance(result["url"], str) or not result["url"] or "unshared_at" not in link:
+        return {**result, "reason": "invalid_metadata"}
+    if result["effective_access"] != access:
+        return {**result, "reason": "access_mismatch"}
+    if result["unshared_at"] is not None:
+        try:
+            expiry = datetime.fromisoformat(result["unshared_at"].replace("Z", "+00:00"))
+            if expiry.tzinfo is None:
+                raise ValueError()
+            remaining = expiry.timestamp() - time.time()
+        except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+            return {**result, "reason": "invalid_metadata"}
+        result["remaining_seconds"] = remaining
+        if remaining <= 0:
+            return {**result, "reason": "expired"}
+        if remaining < minimum:
+            return {**result, "reason": "expiring"}
+    return {**result, "valid": True, "reason": "ok"}
 
 
 def _save_private(path: Path, data: dict) -> None:
@@ -327,6 +376,104 @@ class BoxArtifactClient:
         ):
             raise BoxAPIError("shared_link_verification_failed")
         return link["url"]
+
+    def _shared_link_item(self, kind: str, item_id: str) -> dict:
+        return self.request("GET", f"/{kind}s/{_id(item_id)}",
+                            params={"fields": "id,type,etag,shared_link"})
+
+    def verify_shared_link(self, kind: str, item_id: str, access: str, *,
+                           min_valid_for_seconds: int) -> dict:
+        """Read only: check effective access, expiry and caller-required lifetime.
+
+        Missing/malformed links return valid=False; HTTP/transport failures raise.
+        Explicit unshared_at=None means no expiry; a missing expiry field is unknown.
+        """
+        _validate_link_options(kind, access, min_valid_for_seconds)
+        return _link_snapshot(self._shared_link_item(kind, item_id), access, min_valid_for_seconds)
+
+    def ensure_shared_link(self, kind: str, item_id: str, access: str, *,
+                           min_valid_for_seconds: int, allow_company: bool = False) -> dict:
+        """Ensure an artifact link: reuse, create, extend, then recreate if needed.
+
+        Every write is ETag-guarded and read back. Unknown writes, authentication,
+        permission/rate-limit and concurrency errors stop without further writes.
+        Existing access mismatches are never silently changed. Open links can only
+        be reused. Company writes require allow_company=True on this call.
+        """
+        _validate_link_options(kind, access, min_valid_for_seconds)
+        if type(allow_company) is not bool:
+            raise BoxAPIError("invalid_allow_company")
+        item_id = _id(item_id)
+        endpoint = f"/{kind}s/{item_id}"
+        item = self._shared_link_item(kind, item_id)
+        state = _link_snapshot(item, access, min_valid_for_seconds)
+        if state["valid"]:
+            return {**state, "action": "reused"}
+        if state["reason"] == "access_mismatch":
+            raise BoxAPIError("existing_shared_access_mismatch")
+        if state["reason"] == "invalid_metadata":
+            raise BoxAPIError("shared_link_verification_failed")
+        if access == "open" or (access == "company" and not allow_company):
+            raise BoxAPIError("shared_access_requires_separate_approval")
+
+        def put(current, value):
+            etag = current.get("etag")
+            if not isinstance(etag, str) or not etag:
+                raise BoxAPIError("missing_shared_link_guard")
+            self.request("PUT", endpoint, headers={"If-Match": etag}, json={"shared_link": value})
+
+        def create(current, action, permissions=None):
+            # Let enterprise policy set the expiry; verify the actual result.
+            settings = {"access": access}
+            if permissions:
+                settings["permissions"] = permissions
+            put(current, settings)
+            verified = self.verify_shared_link(kind, item_id, access,
+                                              min_valid_for_seconds=min_valid_for_seconds)
+            if not verified["valid"]:
+                raise BoxAPIError("shared_link_verification_failed")
+            if permissions and any(verified["permissions"].get(key) is not value
+                                   for key, value in permissions.items()):
+                raise BoxAPIError("shared_link_verification_failed")
+            return {**verified, "action": action}
+
+        if state["reason"] == "missing":
+            return create(item, "created")
+
+        original_url = state["url"]
+        # Round up to an RFC3339 whole second, without a fixed business threshold.
+        expiry = datetime.fromtimestamp(math.ceil(time.time() + min_valid_for_seconds), timezone.utc)
+        try:
+            put(item, {"unshared_at": expiry.isoformat()})
+        except BoxAPIError as exc:
+            # Only definite, policy/validation rejections permit a different write.
+            # Never turn timeout/5xx/401/403/429/412 into delete-and-create retries.
+            if str(exc) not in {"box_http_400", "box_http_409", "box_http_422"}:
+                raise
+        item = self._shared_link_item(kind, item_id)
+        renewed = _link_snapshot(item, access, min_valid_for_seconds)
+        if renewed["url"] != original_url:
+            raise BoxAPIError("shared_link_changed")
+        if renewed["valid"]:
+            return {**renewed, "action": "extended"}
+        if renewed["reason"] not in {"expired", "expiring"}:
+            raise BoxAPIError("shared_link_verification_failed")
+
+        permissions = {}
+        if access == "company":
+            previous = item["shared_link"].get("permissions", {})
+            if not isinstance(previous, dict):
+                raise BoxAPIError("shared_link_verification_failed")
+            for key in ("can_download", "can_edit"):
+                if key in previous:
+                    if type(previous[key]) is not bool:
+                        raise BoxAPIError("shared_link_verification_failed")
+                    permissions[key] = previous[key]
+        put(item, None)
+        cleared = self._shared_link_item(kind, item_id)
+        if cleared.get("shared_link", "missing") is not None:
+            raise BoxAPIError("shared_link_removal_verification_failed")
+        return create(cleared, "recreated", permissions)
 
     def download(
         self, item: dict, directory: Path, *, max_bytes=250 * 1024 * 1024

@@ -1282,3 +1282,43 @@ permissions still need to be granted to the impersonated service account.
 WIF refresh failures stop; no alternative credential is silently selected.
 Directory discovery continues to collect only service-account keys. Do not copy
 an ephemeral Actions file into a persistent credential directory.
+
+
+## Verify artifact shared links before delivery
+
+Use the existing dedicated Box artifact OAuth client; no browser, other account,
+or new consent is selected automatically. Upload and link creation are separate
+operations. These are example calls, not instructions to run against production:
+
+```python
+from megaton_lib.box_api import BoxAPIError, client_from_env
+
+required_lifetime = 7 * 24 * 60 * 60  # Caller policy, not a library default.
+# Only when the file/link write has been approved:
+writer = client_from_env(write=True)
+link = writer.ensure_shared_link(
+    'file', file_id, 'company', min_valid_for_seconds=required_lifetime,
+    allow_company=True,
+)
+# link['action']: reused / created / extended / recreated
+# link['url'], link['effective_access'], link['unshared_at'] contain readback data.
+
+# Read only immediately before composing the delivery draft:
+reader = client_from_env()
+verified = reader.verify_shared_link(
+    'file', file_id, 'company', min_valid_for_seconds=required_lifetime,
+)
+if not verified['valid'] or verified['url'] != link['url']:
+    raise BoxAPIError('delivery_shared_link_not_verified')
+# Use verified['url'] in the separately approved draft workflow.
+```
+
+An expiring/expired link is extended first without changing its URL. Only a
+confirmed validation/policy rejection or insufficient lifetime after readback
+permits remove-and-create. Re-creation can invalidate previously distributed
+URLs. Unknown write outcomes, auth/permission/rate-limit/concurrency errors stop;
+use read-only verification before deciding how to recover. Each write requires
+a current ETag, and every final result is read back. Enterprise expiry restrictions
+are respected; a recreated link that still expires too soon fails instead of
+being treated as ready for delivery. `shared_link()` retains its legacy string
+return; use the new methods when expiry and actual effective access matter.

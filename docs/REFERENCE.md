@@ -2365,9 +2365,38 @@ info = describe_auth_context(creds_hint="corp")
   upload本体の失敗は従来どおり停止し、Box上の内容確認後に再開します。
 - 結果は既存UIのupload/file/folder shared linkキーを維持し、file_id/sha1/
   upload_status（created/versioned/skipped_identical）を追加。
-- 既存共有リンクは要求accessが一致する場合のみ再利用。新リンクはinvitedのみ。
+- 互換の `shared_link()` / uploadバッチでは既存リンクを要求access一致時のみ再利用し、
+  新リンクはinvitedのみ。
   company/openは既存リンク再利用の指定として受け付けます。新規作成・権限拡大は
   拒否し、upload結果に共有リンク失敗を記録します。upload成功と共有成功を混同しません。
+- `ensure_shared_link(kind, item_id, access, *, min_valid_for_seconds, allow_company=False)`:
+  納品物の共有リンクを確保し、`url/access/effective_access/unshared_at/permissions`、
+  `valid/reason/remaining_seconds/action` を返します。`min_valid_for_seconds` は
+  非負整数の必須引数（例：7日なら `7 * 24 * 60 * 60`）、固定の期限間近基準はありません。
+  `action` は `reused/created/extended/recreated`。
+  十分な既存リンクは書込なしで再利用。新規・更新のcompanyリンクは、その呼出しで
+  `allow_company=True` とクライアントの `allow_write=True` が必要です。
+  新規openリンクや既存リンクの共有範囲の変更は拒否します。
+- 期限切れ・残存期間不足なら、最初に `unshared_at` のみを更新します（秒単位へ切上げ）。
+  読戻しでURL維持・effective_access・残存期間を確認します。確定した400/409/422の拒否、
+  または延長後も残存期間不足の場合だけ、同じitemのリンクを解除・読戻し・再作成します。
+  再作成では期限を送らず企業ポリシーの実際の `unshared_at` を検証します。
+  companyリンクの既知の `can_download/can_edit` は維持・読戻し確認します。
+  再作成後も期限が要求未満なら失敗し、再送しません。再作成は旧URLを無効にし得ます。
+- 共有リンクの各書込みは直前のETagによるIf-Matchで保護します。
+  ETagなし、URLの競合変更、401/403/429/412、Timeout/5xx/不正write応答、読戻し失敗では停止し、
+  自動再作成しません。解除後に作成が失敗した場合はリンクが無い可能性があります。
+  結果不明時には読取検証だけを行い、ensureを自動再実行しないでください。
+- `verify_shared_link(kind, item_id, access, *, min_valid_for_seconds)`:
+  GETのみ。メール下書きの直前などに呼び、`valid` を必ず確認してください。
+  `reason` は `ok/missing/expired/expiring/access_mismatch/invalid_metadata`。
+  `effective_access` が要求と一致し、URLが存在し、期限前かつ必要残存期間以上であることを検証。
+  明示的な `unshared_at=null` は期限なし、フィールド欠落や不正な日時は不明として拒否します。
+  時刻はtimezone付き日時として比較。HTTP/通信の失敗は例外で、正常な「リンクなし」と区別します。
+  GETによる所有者側メタデータの検証であり、宛先本人のログイン・アクセス権までは検証しません。
+- 既存 `shared_link()` とuploadバッチの共有リンク処理は互換のURL文字列／invited既定を維持します。
+  期限の確認・更新には上記の新APIを明示的に使用してください。新APIのcompany許可を
+  既存バッチへ暗黙に引き継ぎません。
 - URLは通常のBox hostに加え企業サブドメイン（例 `example.box.com`）に対応。
   共有URLのquery/fragmentはヘッダーに含めず、Bearerは固定API hostにのみ送ります。
 - `download_from_box_via_api`: file URL/shared URLまたはfolder URL。
