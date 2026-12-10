@@ -1,6 +1,7 @@
 import hashlib
 import json
 import time
+import unicodedata
 from unittest.mock import Mock
 
 import pytest
@@ -425,3 +426,317 @@ def test_ambiguous_refresh_still_requires_reauthentication(
     with pytest.raises(BoxAPIError, match="reauthentication_required"):
         OAuthTokenFile(path)()
     assert post.call_count == 1
+
+
+@pytest.mark.parametrize("box_form,local_form", [("NFD", "NFC"), ("NFC", "NFD")])
+def test_unicode_equivalent_name_versions_existing_without_rename(tmp_path, box_form, local_form):
+    base_name = "月次レポート.xlsx"
+    box_name = unicodedata.normalize(box_form, base_name)
+    local_name = unicodedata.normalize(local_form, base_name)
+    path = tmp_path / local_name
+    path.write_bytes(b"updated report")
+    digest = hashlib.sha1(b"updated report").hexdigest()
+    existing = {"id": "2", "type": "file", "name": box_name, "sha1": "old", "etag": "3"}
+    api, session = client(
+        response({"entries": [existing], "total_count": 1}),
+        response({"entries": [{"id": "2"}]}),
+        response({"id": "2", "name": box_name, "sha1": digest, "parent": {"id": "1"}}),
+    )
+    result = api.upload("1", path, existing_policy="version")
+    assert result["upload_status"] == "versioned"
+    assert result["name"] == box_name
+    call = session.request.call_args_list[2]
+    assert call.args[1] == "https://upload.box.com/api/2.0/files/2/content"
+    assert call.kwargs["headers"]["If-Match"] == "3"
+    attributes = json.loads(call.kwargs["files"][0][1][1])
+    assert attributes == {"name": box_name}
+
+
+def test_unicode_equivalent_identical_file_is_skipped(tmp_path):
+    path = tmp_path / unicodedata.normalize("NFC", "レポート.xlsx")
+    path.write_bytes(b"report")
+    existing = {"id": "2", "type": "file", "name": unicodedata.normalize("NFD", path.name),
+                "sha1": hashlib.sha1(b"report").hexdigest()}
+    api, session = client(response({"entries": [existing], "total_count": 1}))
+    assert api.upload("1", path, existing_policy="version")["upload_status"] == "skipped_identical"
+    assert session.request.call_count == 2
+
+
+def test_unicode_equivalent_batch_names_fail_before_auth(tmp_path):
+    paths = []
+    for index, form in enumerate(("NFD", "NFC")):
+        directory = tmp_path / str(index)
+        directory.mkdir()
+        path = directory / unicodedata.normalize(form, "レポート.xlsx")
+        path.write_bytes(b"report")
+        paths.append(path)
+    api = Mock()
+    with pytest.raises(BoxAPIError, match="duplicate_batch_file_names"):
+        upload_files_to_box_folder_via_api_sync(
+            parent_folder_url="https://app.box.com/folder/1", file_paths=paths, client=api)
+    api.resolve.assert_not_called()
+    api.upload.assert_not_called()
+
+
+@pytest.mark.parametrize("verified_name", ["different.xlsx", None])
+def test_upload_verification_rejects_different_or_missing_name(tmp_path, verified_name):
+    path, digest = artifact(tmp_path)
+    api, session = client(
+        response({"entries": [], "total_count": 0}),
+        response({"entries": [{"id": "2"}]}),
+        response({"id": "2", "name": verified_name, "sha1": digest, "parent": {"id": "1"}}),
+    )
+    with pytest.raises(BoxAPIError, match="upload_verification_failed"):
+        api.upload("1", path)
+    assert session.request.call_count == 4
+
+
+LINK_NOW = 1800000000
+
+
+def link_data(*, remaining=1209600, access="company", url="https://app.box.com/s/link123"):
+    from datetime import datetime, timezone
+    expiry = (datetime.fromtimestamp(LINK_NOW + remaining, timezone.utc).isoformat()
+              if remaining is not None else None)
+    return {"url": url, "access": access, "effective_access": access, "unshared_at": expiry}
+
+
+def link_item(link, etag="1"):
+    return {"id": "2", "type": "file", "etag": etag, "shared_link": link}
+
+
+@pytest.fixture
+def link_clock(monkeypatch):
+    monkeypatch.setattr("megaton_lib.box_api.time.time", lambda: LINK_NOW)
+
+
+@pytest.mark.parametrize("remaining,minimum,valid,reason", [
+    (None, 604800, True, "ok"), (604800, 604800, True, "ok"),
+    (604799, 604800, False, "expiring"), (1, 0, True, "ok"),
+    (0, 0, False, "expired"), (-1, 604800, False, "expired"),
+])
+def test_verify_shared_link_lifetime_read_only(link_clock, remaining, minimum, valid, reason):
+    link = link_data(remaining=remaining)
+    api, session = client(response(link_item(link)), write=False)
+    result = api.verify_shared_link("file", "2", "company", min_valid_for_seconds=minimum)
+    assert result["valid"] is valid and result["reason"] == reason
+    assert {key: result[key] for key in link} == link
+    assert all(call.args[0] == "GET" for call in session.request.call_args_list)
+
+
+@pytest.mark.parametrize("link,reason", [
+    (None, "missing"), ([], "invalid_metadata"),
+    ({"url": "https://app.box.com/s/key", "effective_access": "company"}, "invalid_metadata"),
+    ({**link_data(), "unshared_at": "not a timestamp"}, "invalid_metadata"),
+    ({**link_data(), "unshared_at": "2027-01-01T00:00:00"}, "invalid_metadata"),
+    ({**link_data(), "effective_access": "invited"}, "access_mismatch"),
+    ({**link_data(), "effective_access": None}, "access_mismatch"),
+    ({**link_data(), "url": ""}, "invalid_metadata"),
+])
+def test_verify_shared_link_invalid_states(link_clock, link, reason):
+    api, session = client(response(link_item(link)), write=False)
+    result = api.verify_shared_link("file", "2", "company", min_valid_for_seconds=604800)
+    assert result["valid"] is False and result["reason"] == reason
+    assert session.request.call_count == 2
+
+
+@pytest.mark.parametrize("minimum", [-1, True, 1.5, "604800", None, 10**1000])
+def test_bad_link_lifetime_rejected_before_request(minimum):
+    api, session = client()
+    for method in (api.verify_shared_link, api.ensure_shared_link):
+        with pytest.raises(BoxAPIError, match="invalid_min_valid_for_seconds"):
+            method("file", "2", "company", min_valid_for_seconds=minimum)
+    assert session.request.call_count == 1
+
+
+@pytest.mark.parametrize("kind", ["file", "folder"])
+def test_ensure_reuses_healthy_company_link_without_write_approval(link_clock, kind):
+    api, session = client(response(link_item(link_data())), write=False)
+    result = api.ensure_shared_link(kind, "2", "company", min_valid_for_seconds=604800)
+    assert result["action"] == "reused" and result["valid"]
+    assert session.request.call_count == 2
+    assert session.request.call_args.args[1].endswith(f"/{kind}s/2")
+
+
+@pytest.mark.parametrize("link", [None, link_data(remaining=-1), link_data(remaining=60)])
+def test_company_creation_or_renewal_requires_explicit_approval(link_clock, link):
+    api, session = client(response(link_item(link)))
+    with pytest.raises(BoxAPIError, match="shared_access_requires_separate_approval"):
+        api.ensure_shared_link("file", "2", "company", min_valid_for_seconds=604800)
+    assert session.request.call_count == 2
+
+
+@pytest.mark.parametrize("access,approved", [("company", True), ("invited", False)])
+def test_ensure_creates_and_reads_back_policy_expiry(link_clock, access, approved):
+    link = link_data(access=access)
+    api, session = client(response(link_item(None)), response({}), response(link_item(link)))
+    result = api.ensure_shared_link("file", "2", access, min_valid_for_seconds=604800,
+                                   allow_company=approved)
+    assert result["action"] == "created" and result["valid"]
+    assert result["unshared_at"] == link["unshared_at"]
+    call = session.request.call_args_list[2]
+    assert call.args[0] == "PUT" and call.kwargs["json"] == {"shared_link": {"access": access}}
+    assert call.kwargs["headers"]["If-Match"] == "1"
+
+
+@pytest.mark.parametrize("remaining", [-1, 60])
+def test_ensure_extends_preserving_url(link_clock, remaining):
+    from datetime import datetime
+    old = link_data(remaining=remaining)
+    extended = link_data(remaining=604800)
+    api, session = client(response(link_item(old)), response({}), response(link_item(extended, "2")))
+    result = api.ensure_shared_link("file", "2", "company", min_valid_for_seconds=604800,
+                                   allow_company=True)
+    assert result["action"] == "extended" and result["url"] == old["url"]
+    call = session.request.call_args_list[2]
+    fields = call.kwargs["json"]["shared_link"]
+    assert list(fields) == ["unshared_at"]
+    assert datetime.fromisoformat(fields["unshared_at"]).timestamp() == LINK_NOW + 604800
+    assert session.request.call_count == 4
+
+
+@pytest.mark.parametrize("extension", [response({}, 400), response({}, 409), response({}, 422), response({})])
+def test_ensure_recreates_only_after_failed_or_insufficient_extension(link_clock, extension):
+    old = link_data(remaining=60)
+    new = link_data(url="https://app.box.com/s/new123")
+    api, session = client(
+        response(link_item(old)), extension, response(link_item(old, "2")),
+        response({}), response(link_item(None, "3")), response({}), response(link_item(new, "4")),
+    )
+    result = api.ensure_shared_link("file", "2", "company", min_valid_for_seconds=604800,
+                                   allow_company=True)
+    assert result["action"] == "recreated" and result["valid"] and result["url"] == new["url"]
+    writes = [call for call in session.request.call_args_list if call.args[0] == "PUT"]
+    assert len(writes) == 3
+    assert writes[1].kwargs["json"] == {"shared_link": None}
+    assert writes[1].kwargs["headers"]["If-Match"] == "2"
+    assert writes[2].kwargs["json"] == {"shared_link": {"access": "company"}}
+    assert writes[2].kwargs["headers"]["If-Match"] == "3"
+
+
+@pytest.mark.parametrize("failure,code", [
+    (requests.Timeout("upstream details"), "write_outcome_unknown"),
+    (response({}, 503), "write_outcome_unknown"),
+    *[(response({}, status), f"box_http_{status}") for status in (401, 403, 429, 412, 404)],
+])
+def test_extension_unknown_auth_or_concurrency_error_never_recreates(link_clock, failure, code):
+    api, session = client(response(link_item(link_data(remaining=-1))), failure)
+    with pytest.raises(BoxAPIError, match=code):
+        api.ensure_shared_link("file", "2", "company", min_valid_for_seconds=604800,
+                               allow_company=True)
+    assert session.request.call_count == 3
+
+
+@pytest.mark.parametrize("access", ["invited", "open"])
+def test_ensure_access_mismatch_is_not_broadened(link_clock, access):
+    api, session = client(response(link_item(link_data(access=access))))
+    with pytest.raises(BoxAPIError, match="existing_shared_access_mismatch"):
+        api.ensure_shared_link("file", "2", "company", min_valid_for_seconds=604800,
+                               allow_company=True)
+    assert session.request.call_count == 2
+
+
+def test_ensure_never_creates_open_link(link_clock):
+    api, session = client(response(link_item(None)))
+    with pytest.raises(BoxAPIError, match="shared_access_requires_separate_approval"):
+        api.ensure_shared_link("file", "2", "open", min_valid_for_seconds=604800, allow_company=True)
+    assert session.request.call_count == 2
+
+
+def test_ensure_write_disabled_cannot_create_company_link(link_clock):
+    api, session = client(response(link_item(None)), write=False)
+    with pytest.raises(BoxAPIError, match="write_not_enabled"):
+        api.ensure_shared_link("file", "2", "company", min_valid_for_seconds=604800, allow_company=True)
+    assert session.request.call_count == 2
+
+
+@pytest.mark.parametrize("stage", ["creation", "recreation"])
+def test_policy_expiry_still_too_short_fails_without_retry(link_clock, stage):
+    if stage == "creation":
+        replies = [response(link_item(None)), response({}), response(link_item(link_data(remaining=60)))]
+    else:
+        replies = [response(link_item(link_data(remaining=-1))), response({}),
+                   response(link_item(link_data(remaining=60), "2")), response({}),
+                   response(link_item(None, "3")), response({}),
+                   response(link_item(link_data(remaining=60), "4"))]
+    api, session = client(*replies)
+    with pytest.raises(BoxAPIError, match="shared_link_verification_failed"):
+        api.ensure_shared_link("file", "2", "company", min_valid_for_seconds=604800, allow_company=True)
+    assert session.request.call_count == len(replies) + 1
+
+
+def test_extension_does_not_remove_concurrently_changed_url(link_clock):
+    api, session = client(response(link_item(link_data(remaining=-1))), response({}),
+                          response(link_item(link_data(remaining=60, url="https://app.box.com/s/changed"))))
+    with pytest.raises(BoxAPIError, match="shared_link_changed"):
+        api.ensure_shared_link("file", "2", "company", min_valid_for_seconds=604800, allow_company=True)
+    assert session.request.call_count == 4
+
+
+def test_recreation_verifies_removal_before_creating(link_clock):
+    old = link_data(remaining=-1)
+    api, session = client(response(link_item(old)), response({}), response(link_item(old, "2")),
+                          response({}), response(link_item(old, "3")))
+    with pytest.raises(BoxAPIError, match="shared_link_removal_verification_failed"):
+        api.ensure_shared_link("file", "2", "company", min_valid_for_seconds=604800, allow_company=True)
+    assert session.request.call_count == 6
+
+
+def test_link_writes_require_etag(link_clock):
+    api, session = client(response(link_item(None, etag=None)))
+    with pytest.raises(BoxAPIError, match="missing_shared_link_guard"):
+        api.ensure_shared_link("file", "2", "company", min_valid_for_seconds=604800, allow_company=True)
+    assert session.request.call_count == 2
+
+
+def test_legacy_shared_link_still_returns_string(link_clock):
+    api, session = client(response(link_item(link_data())))
+    assert api.shared_link("file", "2", "company") == "https://app.box.com/s/link123"
+    assert session.request.call_count == 2
+
+
+def test_ensure_missing_metadata_does_not_assume_link_absent(link_clock):
+    api, session = client(response({"etag": "1"}))
+    with pytest.raises(BoxAPIError, match="shared_link_verification_failed"):
+        api.ensure_shared_link("file", "2", "company", min_valid_for_seconds=604800, allow_company=True)
+    assert session.request.call_count == 2
+
+
+@pytest.mark.parametrize("preserved", [True, False])
+def test_recreation_preserves_and_verifies_permission_restrictions(link_clock, preserved):
+    old = {**link_data(remaining=-1), "permissions": {"can_download": False, "can_edit": False}}
+    new = {**link_data(url="https://app.box.com/s/new123"),
+           "permissions": {"can_download": not preserved, "can_edit": False}}
+    api, session = client(response(link_item(old)), response({}), response(link_item(old, "2")),
+                          response({}), response(link_item(None, "3")), response({}), response(link_item(new)))
+    if preserved:
+        assert api.ensure_shared_link("file", "2", "company", min_valid_for_seconds=604800,
+                                      allow_company=True)["action"] == "recreated"
+    else:
+        with pytest.raises(BoxAPIError, match="shared_link_verification_failed"):
+            api.ensure_shared_link("file", "2", "company", min_valid_for_seconds=604800, allow_company=True)
+    assert session.request.call_args_list[6].kwargs["json"] == {
+        "shared_link": {"access": "company", "permissions": {"can_download": False, "can_edit": False}}}
+
+
+def test_verify_http_failure_raises_without_write(link_clock):
+    api, session = client(response({}, 403), write=False)
+    with pytest.raises(BoxAPIError, match="box_http_403"):
+        api.verify_shared_link("file", "2", "company", min_valid_for_seconds=604800)
+    assert session.request.call_count == 2
+
+
+@pytest.mark.parametrize("kind,access", [("web_link", "company"), ("file", "invalid")])
+def test_link_options_rejected_before_request(kind, access):
+    api, session = client()
+    for method in (api.verify_shared_link, api.ensure_shared_link):
+        with pytest.raises(BoxAPIError):
+            method(kind, "2", access, min_valid_for_seconds=0)
+    assert session.request.call_count == 1
+
+
+def test_approval_must_be_boolean_before_request():
+    api, session = client()
+    with pytest.raises(BoxAPIError, match="invalid_allow_company"):
+        api.ensure_shared_link("file", "2", "company", min_valid_for_seconds=0, allow_company="true")
+    assert session.request.call_count == 1

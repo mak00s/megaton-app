@@ -2,6 +2,22 @@
 
 Only user-impacting changes are listed here (feature additions, bug fixes, and behavior/spec changes). Minor wording edits are omitted.
 
+## Unreleased
+
+- Add artifact `ensure_shared_link` and read-only `verify_shared_link`, returning
+  effective access, expiry, validity and reuse/create/extend/recreate action metadata.
+  Company writes require explicit per-call approval; required remaining lifetime is
+  caller-supplied. Extend first, then recreate only on definite policy rejection or
+  insufficient verified expiry, preserving known company-link permissions.
+- Guard shared-link writes with ETags and readback. Unknown outcomes, auth/permission/
+  rate-limit/concurrency errors stop without recreation. Legacy URL-string helpers
+  and upload-batch policy remain unchanged.
+
+- Box artifact uploads compare names using NFC Unicode normalization plus casefold,
+  preserving the existing Box spelling when adding a version. Readback verification
+  accepts equivalent names; batch validation rejects canonically equivalent duplicate
+  names before authentication or writes.
+
 ## 0.48.0 - 2026-11-23
 
 - Require Megaton >=2.9.0 and support external-account/WIF files in the explicit
