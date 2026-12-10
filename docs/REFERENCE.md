@@ -2352,6 +2352,9 @@ info = describe_auth_context(creds_hint="corp")
 - `upload_files_to_box_folder_via_api_sync`: normal folder URL、正確な子フォルダ名
   （最大2階層）、local file_paths。非文字列の子フォルダ名は認証・書込前に拒否。1ファイル50MiBまで。
   子フォルダ一覧は最大2,000件、全ページで同名を照合。
+- 同名判定はNFC正規化とcasefoldで比較し、NFD/NFCを同一視します。
+  バージョン更新時はBox上の既存名をそのまま保持します。読戻し検証にも同じ比較を使い、
+  バッチの正規化後の同名ファイルは認証・書込前に拒否します。
 - 同一SHA1はskip。異なる同名ファイルは既定error、`existing_policy="version"`
   で既存IDへIf-Match版更新。新規POST409を版更新へ自動変換しません。
 - write後のID/name/parent/SHA1を読み戻し確認。Timeout/5xx/不正write応答は

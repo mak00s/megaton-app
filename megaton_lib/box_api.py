@@ -12,6 +12,7 @@ import os
 import re
 import tempfile
 import time
+import unicodedata
 import zipfile
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -38,6 +39,11 @@ def _name(value: str) -> str:
     ):
         raise BoxAPIError("invalid_file_name")
     return value
+
+
+def _name_key(value: str) -> str:
+    """Compare Box/local names without changing either original spelling."""
+    return unicodedata.normalize("NFC", value).casefold()
 
 
 def _validate_upload(path: Path, existing_policy: str) -> None:
@@ -245,7 +251,7 @@ class BoxArtifactClient:
         found = [
             item
             for item in self.children(folder_id)
-            if item.get("name", "").casefold() == path.name.casefold()
+            if _name_key(item.get("name", "")) == _name_key(path.name)
         ]
         if len(found) > 1 or (found and found[0].get("type") != "file"):
             raise BoxAPIError("ambiguous_destination")
@@ -258,7 +264,7 @@ class BoxArtifactClient:
             f"/files/{_id(existing['id'])}/content" if existing else "/files/content"
         )
         attributes = (
-            {"name": path.name}
+            {"name": existing["name"]}
             if existing
             else {"name": path.name, "parent": {"id": _id(folder_id)}}
         )
@@ -290,7 +296,8 @@ class BoxArtifactClient:
         if (
             verified.get("sha1", "").lower() != digest
             or verified.get("parent", {}).get("id") != folder_id
-            or verified.get("name") != path.name
+            or not isinstance(verified.get("name"), str)
+            or _name_key(verified["name"]) != _name_key(path.name)
         ):
             raise BoxAPIError("upload_verification_failed")
         return {**verified, "upload_status": "versioned" if existing else "created"}
@@ -428,7 +435,7 @@ def upload_files_to_box_folder_via_api_sync(
     paths = [Path(p).expanduser().resolve() for p in file_paths]
     if not paths:
         return []
-    if len({p.name.casefold() for p in paths}) != len(paths):
+    if len({_name_key(p.name) for p in paths}) != len(paths):
         raise BoxAPIError("duplicate_batch_file_names")
     for path in paths:
         _validate_upload(path, existing_policy)

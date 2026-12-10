@@ -2,6 +2,13 @@
 
 Only user-impacting changes are listed here (feature additions, bug fixes, and behavior/spec changes). Minor wording edits are omitted.
 
+## Unreleased
+
+- Box artifact uploads compare names using NFC Unicode normalization plus casefold,
+  preserving the existing Box spelling when adding a version. Readback verification
+  accepts equivalent names; batch validation rejects canonically equivalent duplicate
+  names before authentication or writes.
+
 ## 0.48.0 - 2026-11-23
 
 - Require Megaton >=2.9.0 and support external-account/WIF files in the explicit

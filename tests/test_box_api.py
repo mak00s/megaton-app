@@ -1,6 +1,7 @@
 import hashlib
 import json
 import time
+import unicodedata
 from unittest.mock import Mock
 
 import pytest
@@ -425,3 +426,66 @@ def test_ambiguous_refresh_still_requires_reauthentication(
     with pytest.raises(BoxAPIError, match="reauthentication_required"):
         OAuthTokenFile(path)()
     assert post.call_count == 1
+
+
+@pytest.mark.parametrize("box_form,local_form", [("NFD", "NFC"), ("NFC", "NFD")])
+def test_unicode_equivalent_name_versions_existing_without_rename(tmp_path, box_form, local_form):
+    base_name = "月次レポート.xlsx"
+    box_name = unicodedata.normalize(box_form, base_name)
+    local_name = unicodedata.normalize(local_form, base_name)
+    path = tmp_path / local_name
+    path.write_bytes(b"updated report")
+    digest = hashlib.sha1(b"updated report").hexdigest()
+    existing = {"id": "2", "type": "file", "name": box_name, "sha1": "old", "etag": "3"}
+    api, session = client(
+        response({"entries": [existing], "total_count": 1}),
+        response({"entries": [{"id": "2"}]}),
+        response({"id": "2", "name": box_name, "sha1": digest, "parent": {"id": "1"}}),
+    )
+    result = api.upload("1", path, existing_policy="version")
+    assert result["upload_status"] == "versioned"
+    assert result["name"] == box_name
+    call = session.request.call_args_list[2]
+    assert call.args[1] == "https://upload.box.com/api/2.0/files/2/content"
+    assert call.kwargs["headers"]["If-Match"] == "3"
+    attributes = json.loads(call.kwargs["files"][0][1][1])
+    assert attributes == {"name": box_name}
+
+
+def test_unicode_equivalent_identical_file_is_skipped(tmp_path):
+    path = tmp_path / unicodedata.normalize("NFC", "レポート.xlsx")
+    path.write_bytes(b"report")
+    existing = {"id": "2", "type": "file", "name": unicodedata.normalize("NFD", path.name),
+                "sha1": hashlib.sha1(b"report").hexdigest()}
+    api, session = client(response({"entries": [existing], "total_count": 1}))
+    assert api.upload("1", path, existing_policy="version")["upload_status"] == "skipped_identical"
+    assert session.request.call_count == 2
+
+
+def test_unicode_equivalent_batch_names_fail_before_auth(tmp_path):
+    paths = []
+    for index, form in enumerate(("NFD", "NFC")):
+        directory = tmp_path / str(index)
+        directory.mkdir()
+        path = directory / unicodedata.normalize(form, "レポート.xlsx")
+        path.write_bytes(b"report")
+        paths.append(path)
+    api = Mock()
+    with pytest.raises(BoxAPIError, match="duplicate_batch_file_names"):
+        upload_files_to_box_folder_via_api_sync(
+            parent_folder_url="https://app.box.com/folder/1", file_paths=paths, client=api)
+    api.resolve.assert_not_called()
+    api.upload.assert_not_called()
+
+
+@pytest.mark.parametrize("verified_name", ["different.xlsx", None])
+def test_upload_verification_rejects_different_or_missing_name(tmp_path, verified_name):
+    path, digest = artifact(tmp_path)
+    api, session = client(
+        response({"entries": [], "total_count": 0}),
+        response({"entries": [{"id": "2"}]}),
+        response({"id": "2", "name": verified_name, "sha1": digest, "parent": {"id": "1"}}),
+    )
+    with pytest.raises(BoxAPIError, match="upload_verification_failed"):
+        api.upload("1", path)
+    assert session.request.call_count == 4
