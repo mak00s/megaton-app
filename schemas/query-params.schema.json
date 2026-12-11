@@ -120,6 +120,10 @@
         "properties": {
           "schema_version": { "type": "string", "const": "1.0" },
           "source": { "type": "string", "const": "gsc" },
+          "scope": { "enum": ["overall", "generativeAi"], "default": "overall" },
+          "type": { "enum": ["web", "webMultimodal", "discover", "googleNews", "news", "image", "video"], "default": "web" },
+          "data_state": { "enum": ["final", "all", "hourly_all"], "default": "final" },
+          "aggregation_type": { "enum": ["auto", "byPage", "byProperty", "byNewsShowcasePanel"], "default": "auto" },
           "site_url": { "type": "string", "minLength": 1 },
           "date_range": {
             "type": "object",
@@ -140,7 +144,16 @@
           "pipeline": { "$ref": "#/$defs/pipeline" },
           "save": { "$ref": "#/$defs/save" }
         },
-        "additionalProperties": false
+        "additionalProperties": false,
+        "allOf": [{
+          "if": {"required": ["scope"], "properties": {"scope": {"const": "generativeAi"}}},
+          "then": {"properties": {
+            "type": {"enum": ["web", "webMultimodal", "discover"]},
+            "dimensions": {"items": {"enum": ["date", "page", "country", "device"]}},
+            "data_state": {"enum": ["final", "all"]},
+            "aggregation_type": {"enum": ["auto", "byPage", "byProperty"]}
+          }}
+        }]
       }
     },
     {

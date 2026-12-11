@@ -4,6 +4,10 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Pass GSC performance scope/type/data_state/aggregation_type from the common params
+  CLI through query_gsc to the core service; validate AI dimensions and filters
+  before auth. Preserve default overall callers and do not invent position.
+
 - Add artifact `ensure_shared_link` and read-only `verify_shared_link`, returning
   effective access, expiry, validity and reuse/create/extend/recreate action metadata.
   Company writes require explicit per-call approval; required remaining lifetime is

@@ -16,6 +16,7 @@ import pandas as pd
 import megaton_lib.site_aliases as site_aliases
 from megaton_lib.megaton_client import query_aa, query_bq, query_ga4, query_gsc
 from megaton_lib.params_validator import validate_params
+from megaton_lib.query_normalization import parse_gsc_filter
 from megaton_lib.result_inspector import apply_pipeline
 
 
@@ -52,27 +53,6 @@ def default_query_executors() -> QueryExecutors:
         query_bq=query_bq,
     )
 
-
-def parse_gsc_filter(filter_str: str) -> list[dict[str, str]] | None:
-    """Parse a CLI-style GSC filter expression."""
-    if not filter_str:
-        return None
-
-    filters: list[dict[str, str]] = []
-    for part in filter_str.split(";"):
-        parts = part.split(":", 2)
-        if len(parts) != 3:
-            raise ValueError(
-                f"Invalid filter format: {part}. Expected dimension:operator:expression"
-            )
-        filters.append(
-            {
-                "dimension": parts[0],
-                "operator": parts[1],
-                "expression": parts[2],
-            }
-        )
-    return filters
 
 
 def resolve_and_validate_params(raw: dict[str, Any]) -> dict[str, Any]:
@@ -143,6 +123,7 @@ def execute_query_params(
             limit=params.get("limit", 1000),
             dimension_filter=dimension_filter,
             page_to_path=gsc_page_to_path,
+            **{key: params[key] for key in ("scope", "type", "data_state", "aggregation_type") if key in params},
             **({"allow_incomplete": params["allow_incomplete"]} if "allow_incomplete" in params else {}),
         )
         if df is not None and "clicks" in df.columns:

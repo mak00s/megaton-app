@@ -206,3 +206,25 @@ def group_queries(
         ).reset_index(drop=True),
         audit.reset_index(drop=True),
     )
+
+
+def parse_gsc_filter(filter_str: str) -> list[dict[str, str]] | None:
+    """Parse a CLI-style GSC filter expression."""
+    if not filter_str:
+        return None
+
+    filters: list[dict[str, str]] = []
+    for part in filter_str.split(";"):
+        parts = part.split(":", 2)
+        if len(parts) != 3:
+            raise ValueError(
+                f"Invalid filter format: {part}. Expected dimension:operator:expression"
+            )
+        filters.append(
+            {
+                "dimension": parts[0],
+                "operator": parts[1],
+                "expression": parts[2],
+            }
+        )
+    return filters

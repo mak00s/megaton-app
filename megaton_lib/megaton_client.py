@@ -706,6 +706,10 @@ def query_gsc(
     allow_incomplete: bool = False,
     user_account: str | None = None,
     quota_project: str | None = None,
+    scope: str = "overall",
+    type: str = "web",
+    data_state: str = "final",
+    aggregation_type: str = "auto",
 ) -> pd.DataFrame:
     """Execute GSC query (auto-routed).
 
@@ -726,6 +730,15 @@ def query_gsc(
     _validate_allow_incomplete(allow_incomplete)
     dimensions_l = _normalize_fields(dimensions, name="dimensions")
     dimension_filter_l = _normalize_gsc_dimension_filter(dimension_filter)
+    options = {"scope": scope, "type": type, "data_state": data_state, "aggregation_type": aggregation_type}
+    non_default_options = options != {"scope": "overall", "type": "web", "data_state": "final", "aggregation_type": "auto"}
+    if non_default_options:
+        try:
+            from megaton.gsc_contract import validate_gsc_options
+        except ImportError as exc:
+            raise RuntimeError("Upgrade megaton to a core supporting GSC generativeAi scope") from exc
+        validate_gsc_options(dimensions=dimensions_l, filters=dimension_filter_l,
+                             start_date=start_date, **options)
     if quota_project and not user_account:
         raise ValueError("quota_project requires user_account")
     if user_account:
@@ -748,6 +761,7 @@ def query_gsc(
         "date_range": {"start": start_date, "end": end_date},
         "dimensions": dimensions_l, "limit": limit,
         "filter_d": dimension_filter_l, "page_to_path": page_to_path,
+        **(options if non_default_options else {}),
     }, client=mg)
     return _checked_query_frame(result, allow_incomplete=allow_incomplete)
 
