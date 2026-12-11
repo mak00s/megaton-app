@@ -78,7 +78,7 @@ def validate_params(data: Any) -> tuple[dict[str, Any] | None, list[dict[str, st
     }
     source_optional = {
         "ga4": {"filter_d", "limit", "allow_incomplete", "pipeline", "save", "column_types"},
-        "gsc": {"filter", "limit", "allow_incomplete", "page_to_path", "pipeline", "save", "column_types"},
+        "gsc": {"scope", "type", "data_state", "aggregation_type", "filter", "limit", "allow_incomplete", "page_to_path", "pipeline", "save", "column_types"},
         "aa": {
             "site",
             "segment",
@@ -170,6 +170,18 @@ def validate_params(data: Any) -> tuple[dict[str, Any] | None, list[dict[str, st
                     "Example: [\"date\"]",
                 )
             )
+
+    if source == "gsc" and any(k in normalized for k in ("scope", "type", "data_state", "aggregation_type")):
+        try:
+            from megaton.gsc_contract import validate_gsc_options
+            from megaton_lib.query_normalization import parse_gsc_filter
+            start = resolve_date(normalized["date_range"]["start"])
+            validate_gsc_options(scope=normalized.get("scope", "overall"), type=normalized.get("type", "web"),
+                dimensions=normalized.get("dimensions", []), filters=parse_gsc_filter(normalized.get("filter", "")),
+                start_date=start, data_state=normalized.get("data_state", "final"),
+                aggregation_type=normalized.get("aggregation_type", "auto"))
+        except (ValueError, TypeError, KeyError, ImportError) as exc:
+            errors.append(_err("INVALID_GSC_OPTIONS", str(exc), "$.scope", "Use supported GSC scope/type/dimensions"))
 
     if source in {"ga4", "aa"} and "metrics" in normalized:
         metrics = normalized["metrics"]

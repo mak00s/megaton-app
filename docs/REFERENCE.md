@@ -2456,3 +2456,37 @@ only inside routing handlers: those do not see subsequent redirect hops.
 Unrecognized or encoded payloads yield no event evidence and fail closed when
 the caller requires receipt. HTTP receipt does not establish downstream report
 storage or UI display.
+
+## GSC performance scope (generative AI)
+
+The params CLI (`python scripts/query.py --params request.json --output result.csv`)
+and `query_runner` accept these GSC-only fields: `scope` (`overall`, default, or
+`generativeAi`), `type` (default `web`), `data_state` (default `final`), and
+`aggregation_type` (default `auto`). `scope` is not an authentication scope.
+Generative AI supports `web/webMultimodal/discover`, `date/page/country/device`
+grouping and `page/country/device` filters, with history starting 2026-05-18.
+Query/position and unsupported dimensions/types are rejected before authentication.
+Missing position is not reported as zero. All three output metrics are
+`clicks/impressions/ctr`; existing overall callers retain their old request shape.
+
+```json
+{"schema_version":"1.0","source":"gsc","site_url":"https://example.com/",
+ "date_range":{"start":"2026-11-01","end":"2026-11-30"},
+ "dimensions":["date"],"scope":"generativeAi","type":"web",
+ "data_state":"final","aggregation_type":"auto",
+ "filter":"page:contains:https://example.com/jp/","limit":100000}
+```
+
+`query_gsc(..., scope="generativeAi", type="web")` passes this contract to
+`megaton.query` and the GSC service. A core with the `generativeAi/v1` contract
+(`megaton.gsc_contract`) is required for new options; older unchanged overall
+calls keep working. Empty dimensions request totals. Preserve API pagination
+metadata, and compare matching independent totals to detect top-row omissions.
+
+Until the core contract is released, checkout installs use `pip install -r requirements.txt`:
+that file pins the required core commit. Package metadata keeps `megaton>=2.9.0`
+for existing overall consumers; installing the package without the pinned core does
+not enable the new options and reports an explicit upgrade error.
+
+Official contracts: [AI performance](https://developers.google.com/search/blog/2026/12/search-console-api-ai-platforms),
+[Search Analytics query](https://developers.google.com/webmaster-tools/v1/searchanalytics/query).

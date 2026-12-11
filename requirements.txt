@@ -3,4 +3,7 @@
 # Checkout-local development/runtime dependencies.
 # The package itself only installs megaton_lib; scripts/ and app/ are run from
 # this repository checkout.
+# The new Search Analytics contract is not released on PyPI yet.
+# Pin its reviewed source so checkout installs and CI exercise the same API.
+megaton @ git+https://github.com/mak00s/megaton.git@c9e14ed0e2eb79b4e441d18046f68145a4a037fe
 -e .[local]
