@@ -251,7 +251,7 @@ def style_table_rows(anchor, rows, *, operation_id, cell_style, text_style=None,
 
 
 def replace_text(anchor, match, text, *, operation_id):
-    """Replace one literal within a text paragraph; empty replacement deletes it."""
+    """Replace a unique literal within one run, preserving its text style and link."""
     return {"id": operation_id, "operation": "replace_text", "anchor": anchor, "match": match, "text": text}
 
 
@@ -464,12 +464,15 @@ def plan_mutations(document, *, operations, tab_id=None):
             offsets = [j for j in range(len(n.get("text", ""))) if n["text"].startswith(match, j)] if match else [0]
             if "\n" in match or "\n" in text or n["kind"] != "paragraph" or len(offsets) != 1:
                 raise DocsEditError("Expected one single-line match inside a text paragraph.")
-            new = _movable(n)
-            # Inline edits retain the source run style; they do not rebuild a paragraph.
-            new["text_style_mode"] = "preserve"
             offset = offsets[0] + (len(match) if kind == "insert_text" and position == "after" else 0)
             length = len(match) if kind == "replace_text" else 0
-            new["text"] = n["text"][:offset] + text + n["text"][offset + length:]
+            if kind == "replace_text":
+                new, replacement_style = _replace_run(n, offset, length, text)
+                stage["replacement_style"] = replacement_style
+            else:
+                new = _movable(n)
+                new["text_style_mode"] = "preserve"
+                new["text"] = n["text"][:offset] + text + n["text"][offset:]
             stage.update(offset=utf16_length(n["text"][:offset]), delete_length=utf16_length(match) if length else 0, text=text)
             nodes[i] = new
         elif kind == "style_table_rows":
@@ -502,6 +505,40 @@ def plan_mutations(document, *, operations, tab_id=None):
                "stages": stages, "before": before, "after": nodes, "assets": assets,
                "other_tabs": _other_tabs(document, tid), "context": _context(document, tab)}
     return DocsMutationPlan.from_dict({**payload, "digest": _digest(payload)})
+
+
+def _replace_run(node, offset, length, text):
+    if node["bullet"]:
+        raise DocsEditError("Text replacement supports non-bullet body paragraphs only.")
+    new = deepcopy(node)
+    new.pop("fingerprint", None)
+    patch = new.pop("text_style", {})
+    runs = new.setdefault("runs", [{"text": node["text"], "style": {}}])
+    for run in runs:
+        run["style"].update(patch)
+    cursor = 0
+    for index, run in enumerate(runs):
+        end = cursor + len(run["text"])
+        if cursor <= offset and offset + length <= end:
+            style = run["style"]
+            link = style.get("link")
+            if set(style) - TEXT_FIELDS or ("link" in style and (
+                    not isinstance(link, dict) or set(link) != {"url"}
+                    or not isinstance(link["url"], str) or not link["url"])):
+                raise DocsEditError("Replacement run has unsupported style fields or link type.")
+            local = offset - cursor
+            remainder = run["text"][:local] + text + run["text"][local + length:]
+            runs[index:index + 1] = [{"text": remainder, "style": style}] if remainder else []
+            if runs[-1]["text"].endswith("\n") and "link" in runs[-1]["style"]:
+                last = runs.pop()
+                if last["text"] != "\n":
+                    runs.append({**last, "text": last["text"][:-1]})
+                runs.append({"text": "\n", "style": {k: v for k, v in last["style"].items() if k != "link"}})
+            new["text"] = "".join(r["text"] for r in runs)
+            new["text_style_mode"] = "preserve_runs"
+            return new, style
+        cursor = end
+    raise DocsEditError("Replacement must be contained in a single text run; review separate matches.")
 
 
 def _movable(node):
@@ -561,12 +598,19 @@ def _node_matches(expected, actual, objects):
     if len(wanted) != len(observed):
         return False
     for index, (e, a) in enumerate(zip(wanted, observed)):
+        inherited = actual.get("inherited_text_style", {})
+        if expected.get("text_style_mode") == "preserve_runs":
+            defaults = {**dict.fromkeys(BOOLEAN_TEXT_FIELDS, False),
+                        **{k: v for k, v in inherited.items() if k != "link"}}
+            before, after = {**defaults, **e}, {**defaults, **a}
+            if not (_subset(before, after) and _subset(after, before)):
+                return False
+            continue
         reset = expected.get("text_style_mode") == "reset"
         if not reset and expected["text"][index] == "\n":
             continue
         if expected["text"][index] == "\n":
             e = {k: v for k, v in e.items() if k != "link"}
-        inherited = actual.get("inherited_text_style", {})
         effective = {**dict.fromkeys(BOOLEAN_TEXT_FIELDS, False),
                      **{k: v for k, v in inherited.items() if k in e and k != "link"}, **a}
         if not _subset(e, effective):
@@ -650,13 +694,23 @@ def _compile(stage, document, tid, phase, image_uri=None):
                   "text_style_mode": "patch"}
         return _paragraph_requests(tid, nodes[i]["start"], [target], insert=False,
                                    manage_bullets=stage["change_bullets"])
-    if kind in {"replace_text", "insert_text"}:
+    if kind == "replace_text":
         start = nodes[i]["start"] + stage["offset"]
-        requests = ([{"deleteContentRange": {"range": _range(tid, start, start + stage["delete_length"])}}]
-                    if stage["delete_length"] else [])
+        end = start + utf16_length(stage["text"])
+        requests = []
         if stage["text"]:
-            requests.append(_insert(tid, start, stage["text"]))
+            style = stage["replacement_style"]
+            rng = _range(tid, start, end)
+            fields = ",".join(sorted(TEXT_FIELDS))
+            requests.extend([_insert(tid, start, stage["text"]), {"updateTextStyle": {
+                "range": rng, "textStyle": {k: v for k, v in style.items() if k != "link"}, "fields": fields}}])
+            if "link" in style:
+                requests.append({"updateTextStyle": {"range": rng, "textStyle": style, "fields": fields}})
+        requests.append({"deleteContentRange": {"range": _range(tid, end, end + stage["delete_length"])}})
         return requests
+    if kind == "insert_text":
+        start = nodes[i]["start"] + stage["offset"]
+        return [_insert(tid, start, stage["text"])]
     if kind == "style_table_rows":
         table = nodes[i]
         requests = []

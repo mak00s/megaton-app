@@ -487,7 +487,14 @@ Planは本文を含む。ハッシュは認証署名ではないため、承認�
 対応操作（各操作の `id` は一意な英数字・ハイフン等）:
 - `insert_paragraphs`: `anchor`, `position=before|after`, `paragraphs`。各段落は文字列または
   `text/paragraph_style/text_style/bullet`。改行を含む本文は段落リストへ分ける。
-- `replace_text`: 単一textRun段落内の一意な `match` を `text` に置換。空文字で範囲削除。
+- `replace_text`: 箇条書きでない本文段落内の一意な `match` を `text` に置換する。
+  段落に複数の textRun があっても、対象が1つの run 内なら、その文字書式と URL リンクを引き継ぐ。
+  空文字は範囲削除。改行、run をまたぐ一致、対象 run の未対応書式・文書内リンク、
+  テキスト以外の要素を含む段落は拒否する。たとえばリンク付きの `旧版` を `最新版` に
+  差し替えると、リンク先はそのまま引き継がれる。承認前に保存 Plan の
+  `plan.stages[].after[].runs` で各区間の文字・書式・リンク先を確認する。
+  読み戻しでは置換範囲の内外を検証し、範囲外への書式やリンクの漏れも検出する。
+  更新前に保存した `replace_text` の Plan を適用するには再計画・再承認が必要。
 - `insert_text`: 単一textRun段落内の `match`（省略時は段落全文）の直前/直後へ単一行 `text` を挿入。
 - `delete_paragraphs` / `replace_paragraphs`: `anchor` から `last` までの段落ブロック。
 - `move_paragraphs`: `anchor/last/destination/position`。現在は非箇条書き・単一textRunの

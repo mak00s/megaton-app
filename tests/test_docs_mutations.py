@@ -500,6 +500,113 @@ def test_text_replace_utf16_and_deletion():
     assert p["after"][0]["text"] == "😀  here\n"
 
 
+LABEL_STYLE = {"bold": True}
+LINK_STYLE = {"italic": True, "underline": True, "link": {"url": "https://example.com/report"}}
+
+
+def mixed_document(link_text="old", *, revision="r1", label_style=None, link_style=None, tail_style=None):
+    block = paragraph("")
+    block["paragraph"]["elements"] = [
+        {"textRun": {"content": "😀 Label: ", "textStyle": LABEL_STYLE if label_style is None else label_style}},
+        {"textRun": {"content": link_text, "textStyle": LINK_STYLE if link_style is None else link_style}},
+        {"textRun": {"content": " remains.\n", "textStyle": {} if tail_style is None else tail_style}},
+    ]
+    return document([block], revision=revision)
+
+
+def mixed_replace(match="old", text="new 😀"):
+    return m.replace_text(m.paragraph_anchor("😀 Label: old remains."), match, text, operation_id="replace")
+
+
+def test_mixed_replacement_previews_and_applies_same_link_and_styles(tmp_path):
+    original = mixed_document()
+    plan = plan_for([mixed_replace()], original)
+    assert plan.preview()["plan"]["after"][0]["runs"] == [
+        {"text": "😀 Label: ", "style": LABEL_STYLE},
+        {"text": "new 😀", "style": LINK_STYLE},
+        {"text": " remains.\n", "style": {}},
+    ]
+    client, api = client_with(original, original, mixed_document("new 😀", revision="r2"), revisions=["r2"])
+    assert apply(client, plan, tmp_path)["verified"] is True
+    body = api.batchUpdate.call_args.kwargs["body"]
+    assert body["writeControl"] == {"requiredRevisionId": "r1"}
+    insertion, clear, restore, deletion = body["requests"]
+    assert insertion["insertText"] == {"location": {"tabId": "t.0", "index": 11}, "text": "new 😀"}
+    inserted_range = {"tabId": "t.0", "startIndex": 11, "endIndex": 17}
+    assert clear["updateTextStyle"]["range"] == restore["updateTextStyle"]["range"] == inserted_range
+    assert clear["updateTextStyle"]["textStyle"] == {"italic": True, "underline": True}
+    assert restore["updateTextStyle"]["textStyle"] == LINK_STYLE
+    assert set(clear["updateTextStyle"]["fields"].split(",")) == m.TEXT_FIELDS
+    assert deletion["deleteContentRange"]["range"] == {"tabId": "t.0", "startIndex": 17, "endIndex": 20}
+    api.batchUpdate.return_value.execute.assert_called_once_with(num_retries=0)
+
+
+@pytest.mark.parametrize("match", ["Label: old", "old remains"])
+def test_replace_rejects_cross_run_match(match):
+    with pytest.raises(DocsEditError, match="single text run"):
+        plan_for([mixed_replace(match)], mixed_document())
+
+
+def test_replace_clears_inherited_link_on_plain_replacement():
+    original = mixed_document()
+    plan = plan_for([mixed_replace(" remains.", " stays.")], original).to_dict()
+    requests = m._compile(plan["stages"][0], original, "t.0", "write")
+    style = requests[1]["updateTextStyle"]
+    assert style["textStyle"] == {}
+    assert "link" in style["fields"].split(",")
+
+
+def test_replace_inside_link_preserves_surrounding_link_text():
+    original = mixed_document("the old copy")
+    op = m.replace_text(m.paragraph_anchor("😀 Label: the old copy remains."),
+                        "old", "new", operation_id="replace")
+    payload = plan_for([op], original).to_dict()
+    assert payload["after"][0]["runs"][1] == {"text": "the new copy", "style": LINK_STYLE}
+
+
+def test_replace_rejects_internal_link_on_target_run():
+    original = mixed_document(link_style={"link": {"heading": {"id": "heading1", "tabId": "t.0"}}})
+    with pytest.raises(DocsEditError, match="unsupported style fields or link type"):
+        plan_for([mixed_replace()], original)
+
+
+def test_replacing_new_linked_paragraph_keeps_newline_unlinked():
+    insert = m.insert_paragraphs_after_anchor(m.paragraph_anchor("Title"),
+        [{"text": "old", "text_style": LINK_STYLE}], operation_id="insert")
+    replace = m.replace_text(m.paragraph_anchor("old"), "old", "new", operation_id="replace")
+    payload = plan_for([insert, replace]).to_dict()
+    assert payload["after"][1]["runs"] == [
+        {"text": "new", "style": LINK_STYLE},
+        {"text": "\n", "style": {"italic": True, "underline": True}},
+    ]
+
+
+@pytest.mark.parametrize("changed_styles", [
+    {"link_style": {"italic": True, "underline": True}},
+    {"link_style": {**LINK_STYLE, "link": {"url": "https://example.com/other"}}},
+    {"label_style": {}},
+    {"tail_style": {"link": LINK_STYLE["link"]}},
+])
+def test_mixed_replace_readback_rejects_style_and_link_drift(tmp_path, changed_styles):
+    original = mixed_document()
+    plan = plan_for([mixed_replace()], original)
+    after = mixed_document("new 😀", revision="r2", **changed_styles)
+    client, api = client_with(original, original, after, revisions=["r2"])
+    receipt = apply(client, plan, tmp_path)
+    assert receipt["verified"] is False
+    assert receipt["mismatches"] == ["block:0:paragraph_mismatch"]
+    api.batchUpdate.assert_called_once()
+
+
+def test_mixed_replace_stale_revision_never_writes(tmp_path):
+    plan = plan_for([mixed_replace()], mixed_document())
+    client, api = client_with(mixed_document(revision="r2"))
+    with pytest.raises(DocsEditError, match="plan and review again"):
+        apply(client, plan, tmp_path)
+    api.batchUpdate.assert_not_called()
+    assert not (tmp_path / "receipt.json").exists()
+
+
 def test_inline_insert_and_overlapping_match_rejection():
     p = plan_for([{"id": "inline", "operation": "insert_text", "anchor": m.paragraph_anchor("Title"),
                    "text": " addition"}]).to_dict()
