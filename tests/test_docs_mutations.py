@@ -518,6 +518,45 @@ def mixed_replace(match="old", text="new 😀"):
     return m.replace_text(m.paragraph_anchor("😀 Label: old remains."), match, text, operation_id="replace")
 
 
+def test_replace_rejects_empty_match_during_planning():
+    with pytest.raises(DocsEditError, match="nonempty match; use insert_text"):
+        plan_for([mixed_replace("")], mixed_document())
+
+
+@pytest.mark.parametrize("readback_style, verified", [
+    ({"underline": True}, True),
+    ({"underline": True, "italic": True, "fontSize": {"magnitude": 14, "unit": "PT"}}, True),
+    ({"underline": True, "italic": False}, False),
+    ({"underline": True, "fontSize": {"magnitude": 10, "unit": "PT"}}, False),
+])
+def test_mixed_replace_preserves_inherited_named_style(tmp_path, readback_style, verified):
+    def heading(text, style, revision):
+        snapshot = mixed_document(text, link_style=style, revision=revision)
+        tab = snapshot["tabs"][0]["documentTab"]
+        tab["body"]["content"][0]["paragraph"]["paragraphStyle"]["namedStyleType"] = "HEADING_2"
+        tab["namedStyles"] = {"styles": [
+            {"namedStyleType": "NORMAL_TEXT", "textStyle": {"fontSize": {"magnitude": 10, "unit": "PT"}}},
+            {"namedStyleType": "HEADING_2", "textStyle": {
+                "italic": True, "fontSize": {"magnitude": 14, "unit": "PT"}}},
+        ]}
+        return snapshot
+
+    original = heading("old", {"underline": True}, "r1")
+    plan = plan_for([mixed_replace()], original)
+    preview = plan.preview()["plan"]["after"][0]
+    assert preview["runs"][1] == {"text": "new 😀", "style": {"underline": True}}
+    assert preview["inherited_text_style"] == {"italic": True, "fontSize": {"magnitude": 14, "unit": "PT"}}
+    after = heading("new 😀", readback_style, "r2")
+    client, api = client_with(original, original, after, revisions=["r2"])
+    receipt = apply(client, plan, tmp_path)
+    assert receipt["verified"] is verified
+    if not verified:
+        assert receipt["mismatches"] == ["block:0:paragraph_mismatch"]
+    style_request = api.batchUpdate.call_args.kwargs["body"]["requests"][1]["updateTextStyle"]
+    assert style_request["textStyle"] == {"underline": True}
+    assert {"italic", "fontSize"} <= set(style_request["fields"].split(","))
+
+
 def test_mixed_replacement_previews_and_applies_same_link_and_styles(tmp_path):
     original = mixed_document()
     plan = plan_for([mixed_replace()], original)

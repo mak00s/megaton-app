@@ -459,7 +459,10 @@ def plan_mutations(document, *, operations, tab_id=None):
             stage["text_patch"] = op.get("text_style", {})
         elif kind in {"replace_text", "insert_text"}:
             n = nodes[i]
-            match = _text(op.get("match", n.get("text", "").removesuffix("\n")), empty=kind == "insert_text")
+            match = op.get("match", n.get("text", "").removesuffix("\n"))
+            if kind == "replace_text" and match == "":
+                raise DocsEditError("replace_text requires a nonempty match; use insert_text to insert text.")
+            match = _text(match, empty=kind == "insert_text")
             text = _text(op.get("text"), empty=kind == "replace_text")
             offsets = [j for j in range(len(n.get("text", ""))) if n["text"].startswith(match, j)] if match else [0]
             if "\n" in match or "\n" in text or n["kind"] != "paragraph" or len(offsets) != 1:
