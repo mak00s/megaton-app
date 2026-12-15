@@ -4,6 +4,10 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Extend reviewed Docs replacements to existing table cells and list paragraphs.
+  Add guarded deletion of body tables, standalone image paragraphs and blank
+  paragraphs identified by surrounding anchors.
+
 - Preserve character styles and URL links when a reviewed Docs `replace_text`
   match fits inside one text run in a mixed-style paragraph. Show the resulting
   runs in the Plan and verify style and link preservation on readback.

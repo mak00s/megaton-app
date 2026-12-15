@@ -646,6 +646,191 @@ def test_mixed_replace_stale_revision_never_writes(tmp_path):
     assert not (tmp_path / "receipt.json").exists()
 
 
+def cell_table(text="😀 old copy", *, link=LINK_STYLE):
+    block = table([["Key", "Value"], ["Entry", ""]], styled=True)
+    rows = block["table"]["tableRows"]
+    cell = rows[1]["tableCells"][1]["content"][0]
+    cell["paragraph"]["elements"] = [
+        {"textRun": {"content": "😀 ", "textStyle": LABEL_STYLE}},
+        {"textRun": {"content": text.removeprefix("😀 "), "textStyle": link}},
+        {"textRun": {"content": "\n", "textStyle": {}}},
+    ]
+    return block
+
+
+def cell_plan(original, match="old", replacement="new 😀", **kwargs):
+    fingerprint = m.get_normalized_outline(original)[1]["fingerprint"]
+    return plan_for([m.replace_text(m.table_cell_anchor(fingerprint, 1, 1, **kwargs),
+                                    match, replacement, operation_id="cell-edit")], original)
+
+
+def test_replace_in_existing_cell_compiles_utf16_and_preserves_link(tmp_path):
+    original = document([paragraph("Title"), cell_table(), paragraph("Tail")])
+    plan = cell_plan(original)
+    preview = plan.preview()["plan"]["after"][1]["cells"][1][1]["paragraphs"][0]
+    assert preview["runs"][1] == {"text": "new 😀 copy", "style": LINK_STYLE}
+    after = document([paragraph("Title"), cell_table("😀 new 😀 copy"), paragraph("Tail")], revision="r2")
+    client, api = client_with(original, original, after, revisions=["r2"])
+    assert apply(client, plan, tmp_path)["verified"]
+    body = api.batchUpdate.call_args.kwargs["body"]
+    assert body["writeControl"] == {"requiredRevisionId": "r1"}
+    insert, _, update, delete = body["requests"]
+    block = original["tabs"][0]["documentTab"]["body"]["content"][1]
+    cell = block["table"]["tableRows"][1]["tableCells"][1]["content"][0]
+    start = cell["startIndex"] + 3
+    assert insert["insertText"]["location"] == {"tabId": "t.0", "index": start}
+    assert update["updateTextStyle"]["textStyle"] == LINK_STYLE
+    assert delete["deleteContentRange"]["range"] == {"tabId": "t.0", "startIndex": start + 6, "endIndex": start + 9}
+
+
+@pytest.mark.parametrize("drift", ["other_cell_style", "column_width", "target_link"])
+def test_cell_edit_detects_readback_drift(tmp_path, drift):
+    original = document([paragraph("Title"), cell_table(), paragraph("Tail")])
+    plan = cell_plan(original)
+    block = cell_table("😀 new 😀 copy", link={} if drift == "target_link" else LINK_STYLE)
+    if drift == "other_cell_style":
+        block["table"]["tableRows"][1]["tableCells"][0]["tableCellStyle"]["paddingLeft"] = {"magnitude": 10, "unit": "PT"}
+    if drift == "column_width":
+        block["table"]["tableStyle"]["tableColumnProperties"] = [{"widthType": "EVENLY_DISTRIBUTED"}] * 2
+    after = document([paragraph("Title"), block, paragraph("Tail")], revision="r2")
+    client, api = client_with(original, original, after, revisions=["r2"])
+    receipt = apply(client, plan, tmp_path)
+    assert not receipt["verified"] and receipt["mismatches"] == ["block:1:table_mismatch"]
+    api.batchUpdate.assert_called_once()
+
+
+@pytest.mark.parametrize("condition, error", [
+    ("merged", "unmerged"), ("nested", "unmerged"), ("duplicate", "found 2"),
+    ("cross_run", "single text run"), ("multiple_paragraphs", "paragraph index"),
+])
+def test_cell_replacement_rejects_unsafe_target(condition, error):
+    block = cell_table()
+    cell = block["table"]["tableRows"][1]["tableCells"][1]
+    if condition == "merged":
+        cell["tableCellStyle"]["columnSpan"] = 2
+    if condition == "nested":
+        cell["content"].append(table([["Nested"]]))
+    if condition == "multiple_paragraphs":
+        cell["content"].append(paragraph("Second paragraph"))
+    duplicate = [block] if condition == "duplicate" else []
+    doc = document([paragraph("Title"), block, *duplicate, paragraph("Tail")])
+    with pytest.raises(DocsEditError, match=error):
+        cell_plan(doc, "😀 old" if condition == "cross_run" else "old")
+    if condition == "multiple_paragraphs":
+        cell_plan(doc, "Second", paragraph=1)
+
+
+def test_multiple_cell_edits_reindex_in_one_plan(tmp_path):
+    def make_doc(first, second, revision):
+        return document([paragraph("Title"), table([[first, second]]), paragraph("Tail")], revision=revision)
+
+    original = make_doc("A", "B", "r1")
+    fingerprint = m.get_normalized_outline(original)[1]["fingerprint"]
+    plan = plan_for([
+        m.replace_text(m.table_cell_anchor(fingerprint, 0, 0), "A", "😀 Next", operation_id="first"),
+        m.replace_text(m.table_cell_anchor(fingerprint, 0, 1), "B", "End", operation_id="second"),
+    ], original)
+    intermediate = make_doc("😀 Next", "B", "r2")
+    client, api = client_with(original, original, intermediate, make_doc("😀 Next", "End", "r3"),
+                              revisions=["r2", "r3"])
+    assert apply(client, plan, tmp_path)["verified"]
+    second = intermediate["tabs"][0]["documentTab"]["body"]["content"][1]["table"]["tableRows"][0]["tableCells"][1]
+    assert api.batchUpdate.call_args.kwargs["body"]["requests"][0]["insertText"]["location"]["index"] == (
+        second["content"][0]["startIndex"])
+
+
+@pytest.mark.parametrize("list_id, verified", [("list1", True), ("other", False)])
+def test_replace_bullet_preserves_list_id_and_level(tmp_path, list_id, verified):
+    def list_doc(text, identity, revision):
+        item = paragraph(text, bullet=True, bold=True)
+        item["paragraph"]["bullet"] = {"listId": identity, "nestingLevel": 1}
+        return document([paragraph("Title"), item, paragraph("Tail")], revision=revision)
+
+    original = list_doc("Old item", "list1", "r1")
+    plan = plan_for([m.replace_text(m.paragraph_anchor("Old item"), "Old", "New", operation_id="item")], original)
+    assert plan.to_dict()["after"][1]["bullet_properties"]["level"] == 1
+    client, api = client_with(original, original, list_doc("New item", list_id, "r2"), revisions=["r2"])
+    assert apply(client, plan, tmp_path)["verified"] is verified
+    assert set().union(*(r.keys() for r in api.batchUpdate.call_args.kwargs["body"]["requests"])) == {
+        "insertText", "updateTextStyle", "deleteContentRange"}
+
+
+def test_replace_rejects_empty_bullet():
+    original = document([paragraph("Bullet", bullet=True), paragraph("")])
+    op = m.replace_text(m.paragraph_anchor("Bullet"), "Bullet", "", operation_id="item")
+    with pytest.raises(DocsEditError, match="empty bullet"):
+        plan_for([op], original)
+
+
+def standalone_image():
+    image = paragraph("")
+    image["paragraph"]["elements"].insert(0, {"inlineObjectElement": {"inlineObjectId": "image1"}})
+    return image
+
+
+@pytest.mark.parametrize("kind", ["table", "image", "empty"])
+@pytest.mark.parametrize("changed_tail", [False, True])
+def test_delete_exact_body_block_and_verify_neighbours(tmp_path, kind, changed_tail):
+    title, tail = paragraph("Title", style="HEADING_1"), paragraph("Tail")
+    middle = {"table": [table([["Value"]])], "image": [standalone_image()],
+              "empty": [paragraph("", bold=True), paragraph("")]}[kind]
+    original = document([title, *middle, tail])
+    outline = m.get_normalized_outline(original)
+    if kind == "table":
+        op = m.delete_table(outline[1]["fingerprint"], operation_id="remove")
+    elif kind == "image":
+        op = m.delete_image_paragraph("image1", operation_id="remove")
+    else:
+        op = m.delete_empty_paragraph(m.paragraph_anchor("Title"), m.paragraph_anchor("Tail"),
+                                      index=1, operation_id="remove")
+    plan = plan_for([op], original)
+    index = 2 if kind == "empty" else 1
+    assert plan.to_dict()["stages"][0]["range"] == [index, index + 1]
+    remaining = [middle[0]] if kind == "empty" else []
+    after = document([title, *remaining, paragraph("Changed") if changed_tail else tail], revision="r2")
+    client, api = client_with(original, original, after, revisions=["r2"])
+    assert apply(client, plan, tmp_path)["verified"] is not changed_tail
+    target = outline[index]
+    assert api.batchUpdate.call_args.kwargs["body"]["requests"] == [
+        {"deleteContentRange": {"range": {"tabId": "t.0", "startIndex": target["start"], "endIndex": target["end"]}}}]
+
+
+def test_empty_delete_requires_unique_gap_and_explicit_index():
+    title, tail = m.paragraph_anchor("Title"), m.paragraph_anchor("Tail")
+    op = m.delete_empty_paragraph(title, tail, operation_id="remove")
+    with pytest.raises(DocsEditError, match="zero-based index"):
+        plan_for([op], document([paragraph("Title"), paragraph(""), paragraph(""), paragraph("Tail")]))
+    with pytest.raises(DocsEditError, match="only existing plain empty paragraphs"):
+        plan_for([op], document([paragraph("Title"), paragraph(""), paragraph("Keep"), paragraph("Tail")]))
+
+
+def test_empty_delete_preserves_required_newline_before_table():
+    original = document([paragraph("Title"), paragraph(""), table([["Value"]]), paragraph("Tail")])
+    table_anchor = {"kind": "table", "fingerprint": m.get_normalized_outline(original)[2]["fingerprint"]}
+    op = m.delete_empty_paragraph(m.paragraph_anchor("Title"), table_anchor, operation_id="remove")
+    with pytest.raises(DocsEditError, match="newline before a table"):
+        plan_for([op], original)
+
+
+def test_reject_image_with_text_and_terminal_image():
+    image = standalone_image()
+    op = m.delete_image_paragraph("image1", operation_id="remove")
+    with pytest.raises(DocsEditError, match="final body block"):
+        plan_for([op], document([paragraph("Title"), image]))
+    image["paragraph"]["elements"][-1]["textRun"]["content"] = "Caption\n"
+    with pytest.raises(DocsEditError, match="found 0"):
+        plan_for([op], document([paragraph("Title"), image, paragraph("Tail")]))
+
+
+def test_cell_edit_revision_conflict_does_not_write(tmp_path):
+    blocks = [paragraph("Title"), cell_table(), paragraph("Tail")]
+    plan = cell_plan(document(blocks))
+    client, api = client_with(document(blocks, revision="r2"))
+    with pytest.raises(DocsEditError, match="plan and review again"):
+        apply(client, plan, tmp_path)
+    api.batchUpdate.assert_not_called()
+
+
 def test_inline_insert_and_overlapping_match_rejection():
     p = plan_for([{"id": "inline", "operation": "insert_text", "anchor": m.paragraph_anchor("Title"),
                    "text": " addition"}]).to_dict()

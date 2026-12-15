@@ -52,13 +52,13 @@ def _text(value, *, empty=False):
     return value
 
 
-def _semantic(value):
+def _semantic(value, *, keep_list_ids=False):
     # Indices and generated list IDs change after insertion, but not content.
     if isinstance(value, dict):
-        return {k: _semantic(v) for k, v in value.items()
-                if k not in {"startIndex", "endIndex", "listId", "contentUri"}}
+        return {k: _semantic(v, keep_list_ids=keep_list_ids) for k, v in value.items()
+                if k not in {"startIndex", "endIndex", "contentUri"} and (keep_list_ids or k != "listId")}
     if isinstance(value, list):
-        return [_semantic(v) for v in value]
+        return [_semantic(v, keep_list_ids=keep_list_ids) for v in value]
     return value
 
 
@@ -172,6 +172,20 @@ def paragraph_anchor(text: str, *, named_style_type=None, within_heading=None) -
     return result
 
 
+def table_cell_anchor(fingerprint, row, column, *, paragraph=None):
+    anchor = {"kind": "table_cell", "fingerprint": fingerprint, "row": row, "column": column}
+    if paragraph is not None:
+        anchor["paragraph"] = paragraph
+    return anchor
+
+
+def _fingerprint_anchor(anchor):
+    value = anchor.get("fingerprint")
+    if not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+        raise DocsEditError("Expected a table fingerprint from the document outline.")
+    return {"kind": "table", "fingerprint": value}
+
+
 def _find(nodes, anchor):
     if not isinstance(anchor, dict):
         raise DocsEditError("Expected an anchor object.")
@@ -253,6 +267,81 @@ def style_table_rows(anchor, rows, *, operation_id, cell_style, text_style=None,
 def replace_text(anchor, match, text, *, operation_id):
     """Replace a unique literal within one run, preserving its text style and link."""
     return {"id": operation_id, "operation": "replace_text", "anchor": anchor, "match": match, "text": text}
+
+
+def delete_table(fingerprint, *, operation_id):
+    return {"id": operation_id, "operation": "delete_table",
+            "anchor": {"kind": "table", "fingerprint": fingerprint}}
+
+
+def delete_image_paragraph(object_id, *, operation_id):
+    return {"id": operation_id, "operation": "delete_image_paragraph",
+            "anchor": {"kind": "image", "object_id": object_id}}
+
+
+def delete_empty_paragraph(before, after, *, operation_id, index=None):
+    anchor = {"kind": "empty_paragraph", "before": before, "after": after}
+    if index is not None:
+        anchor["index"] = index
+    return {"id": operation_id, "operation": "delete_empty_paragraph", "anchor": anchor}
+
+
+def _index(value, size, name):
+    if type(value) is not int or not 0 <= value < size:
+        raise DocsEditError(f"Invalid zero-based {name} index.")
+    return value
+
+
+def _cell_target(nodes, anchor):
+    if set(anchor) - {"kind", "fingerprint", "row", "column", "paragraph"}:
+        raise DocsEditError("Unsupported table cell anchor fields.")
+    fingerprint = _fingerprint_anchor(anchor)["fingerprint"]
+    matches = [i for i, n in enumerate(nodes) if n["kind"] == "table"
+               and fingerprint in (n.get("fingerprint"), n.get("cell_source"))]
+    if len(matches) != 1:
+        raise DocsEditError(f"Expected one table anchor match; found {len(matches)}.")
+    index = matches[0]
+    table = nodes[index]
+    if not table["editable"]:
+        raise DocsEditError("Cell replacement requires an unmerged table with text paragraphs only.")
+    row = _index(anchor.get("row"), len(table["cells"]), "row")
+    column = _index(anchor.get("column"), len(table["cells"][row]), "column")
+    paragraphs = table["cells"][row][column]["paragraphs"]
+    if "paragraph" not in anchor and len(paragraphs) != 1:
+        raise DocsEditError("Specify the paragraph index in a cell with multiple paragraphs.")
+    paragraph = _index(anchor.get("paragraph", 0), len(paragraphs), "paragraph")
+    return index, (row, column, paragraph), paragraphs[paragraph]
+
+
+def _table_guard(raw, targets):
+    without_edited_runs = deepcopy(raw)
+    for row, column, paragraph in targets:
+        block = without_edited_runs["table"]["tableRows"][row]["tableCells"][column]["content"][paragraph]
+        block["paragraph"].pop("elements")
+    return _digest(_semantic(without_edited_runs, keep_list_ids=True))
+
+
+def _empty_target(nodes, anchor, original):
+    if (not isinstance(anchor, dict) or anchor.get("kind") != "empty_paragraph" or
+            set(anchor) - {"kind", "before", "after", "index"}):
+        raise DocsEditError("Empty paragraph deletion requires before and after anchors.")
+    before, after = (_find(nodes, anchor.get(key)) for key in ("before", "after"))
+    for boundary in (nodes[before], nodes[after]):
+        if boundary["kind"] not in {"table", "image"} and (
+                boundary["kind"] != "paragraph" or not boundary["text"].strip()):
+            raise DocsEditError("Empty paragraph boundaries must be nonempty body elements.")
+    candidates = range(before + 1, after)
+    if not candidates or any(
+            nodes[i]["kind"] != "paragraph" or nodes[i]["text"] != "\n" or nodes[i]["bullet"] or
+            nodes[i]["paragraph_style"]["namedStyleType"] != "NORMAL_TEXT" or
+            nodes[i]["paragraph_style"].get("headingId") or
+            (nodes[i].get("fingerprint") not in original) or
+            original[nodes[i]["fingerprint"]]["paragraph"].get("positionedObjectIds")
+            for i in candidates):
+        raise DocsEditError("Expected only existing plain empty paragraphs between the two anchors.")
+    if len(candidates) > 1 and "index" not in anchor:
+        raise DocsEditError("Multiple empty paragraphs between anchors; specify their zero-based index.")
+    return candidates[_index(anchor.get("index", 0), len(candidates), "empty paragraph")]
 
 
 def _paragraph(spec):
@@ -355,7 +444,12 @@ def plan_mutations(document, *, operations, tab_id=None):
         raise DocsEditError("An editable snapshot without suggestions is required.")
     if not isinstance(operations, list) or not operations:
         raise DocsEditError("Provide a nonempty operation list.")
-    nodes = _expected(_nodes(tab))
+    snapshot = _nodes(tab)
+    original = {n["fingerprint"]: n["raw"] for n in snapshot}
+    nodes = _expected(snapshot)
+    original_bullets = [(node, raw["raw"]["paragraph"]["bullet"]["listId"])
+                        for node, raw in zip(nodes, snapshot)
+                        if raw["raw"].get("paragraph", {}).get("bullet", {}).get("listId")]
     before = deepcopy(nodes)
     stages, assets, seen = [], [], set()
     for op in deepcopy(operations):
@@ -363,8 +457,23 @@ def plan_mutations(document, *, operations, tab_id=None):
         if oid in seen:
             raise DocsEditError("Operation IDs must be unique.")
         seen.add(oid)
-        i = _find(nodes, op.get("anchor"))
         kind = op.get("operation")
+        anchor = op.get("anchor")
+        cell = None
+        if kind == "replace_text" and isinstance(anchor, dict) and anchor.get("kind") == "table_cell":
+            i, cell, target = _cell_target(nodes, anchor)
+        elif kind == "delete_empty_paragraph":
+            i = _empty_target(nodes, anchor, original)
+        else:
+            if kind == "delete_table":
+                if not isinstance(anchor, dict) or anchor.get("kind") != "table" or anchor.get("operation_id"):
+                    raise DocsEditError("Table deletion requires a table fingerprint anchor.")
+                _fingerprint_anchor(anchor)
+            if kind == "delete_image_paragraph" and (
+                    not isinstance(anchor, dict) or anchor.get("kind") != "image" or
+                    not anchor.get("object_id") or anchor.get("operation_id")):
+                raise DocsEditError("Image paragraph deletion requires an inline object ID anchor.")
+            i = _find(nodes, anchor)
         position = op.get("position", "after")
         if position not in {"before", "after"}:
             raise DocsEditError("Position must be before or after.")
@@ -417,6 +526,19 @@ def plan_mutations(document, *, operations, tab_id=None):
                 stage["phases"] = ["table", "values", "styles"]
             nodes[at:at] = new
             stage["new"] = deepcopy(new)
+        elif kind in {"delete_table", "delete_image_paragraph", "delete_empty_paragraph"}:
+            if i == len(nodes) - 1:
+                raise DocsEditError("Cannot delete the final body block.")
+            if kind != "delete_table" and nodes[i + 1]["kind"] not in {"paragraph", "image", "mixed"}:
+                raise DocsEditError("Cannot delete the paragraph newline before a table or other structure.")
+            if kind == "delete_image_paragraph":
+                raw = original.get(nodes[i].get("fingerprint"), {}).get("paragraph", {})
+                elements = raw.get("elements", [])
+                if (nodes[i]["bullet"] or raw.get("positionedObjectIds") or len(elements) != 2 or
+                        not any("inlineObjectElement" in e for e in elements) or
+                        not any(e.get("textRun", {}).get("content") == "\n" for e in elements)):
+                    raise DocsEditError("Image deletion requires an existing standalone inline-image paragraph.")
+            del nodes[i]
         elif kind in {"delete_paragraphs", "replace_paragraphs", "move_paragraphs"}:
             last = _find(nodes, op.get("last", op["anchor"]))
             if last < i or last == len(nodes) - 1 or any(n["kind"] != "paragraph" for n in nodes[i:last + 1]):
@@ -454,11 +576,12 @@ def plan_mutations(document, *, operations, tab_id=None):
                     raise DocsEditError("Invalid bullet specification.")
                 n["bullet"] = op["bullet"]
                 n.pop("bullet_properties", None)
+                n.pop("preserved_list", None)
             stage["change_bullets"] = "bullet" in op
             stage["paragraph_patch"] = op.get("paragraph_style", {})
             stage["text_patch"] = op.get("text_style", {})
         elif kind in {"replace_text", "insert_text"}:
-            n = nodes[i]
+            n = target if cell is not None else nodes[i]
             match = op.get("match", n.get("text", "").removesuffix("\n"))
             if kind == "replace_text" and match == "":
                 raise DocsEditError("replace_text requires a nonempty match; use insert_text to insert text.")
@@ -477,7 +600,21 @@ def plan_mutations(document, *, operations, tab_id=None):
                 new["text_style_mode"] = "preserve"
                 new["text"] = n["text"][:offset] + text + n["text"][offset:]
             stage.update(offset=utf16_length(n["text"][:offset]), delete_length=utf16_length(match) if length else 0, text=text)
-            nodes[i] = new
+            if cell is None:
+                if kind == "replace_text" and n["bullet"] and "bullet_properties" in n:
+                    list_id = next((value for node, value in original_bullets if node is n), None)
+                    if list_id:
+                        new["preserved_list"] = list_id
+                nodes[i] = new
+            else:
+                row, column, paragraph = cell
+                table = nodes[i]
+                if "cell_source" not in table:
+                    table["cell_source"] = table.pop("fingerprint")
+                targets = sorted({tuple(c) for c in table.get("cell_targets", [])} | {cell})
+                table.update(cell_targets=targets, cell_guard=_table_guard(original[table["cell_source"]], targets))
+                table["cells"][row][column]["paragraphs"][paragraph] = new
+                stage["cell"] = cell
         elif kind == "style_table_rows":
             n = nodes[i]
             if n["kind"] != "table" or not n.get("editable", "fingerprint" not in n):
@@ -511,8 +648,8 @@ def plan_mutations(document, *, operations, tab_id=None):
 
 
 def _replace_run(node, offset, length, text):
-    if node["bullet"]:
-        raise DocsEditError("Text replacement supports non-bullet body paragraphs only.")
+    if node["bullet"] and not (node["text"][:offset] + text + node["text"][offset + length:]).strip():
+        raise DocsEditError("Replacement would leave an empty bullet paragraph.")
     new = deepcopy(node)
     new.pop("fingerprint", None)
     patch = new.pop("text_style", {})
@@ -563,6 +700,14 @@ def _node_matches(expected, actual, objects):
     if expected["kind"] != actual["kind"]:
         return False
     if expected["kind"] == "table":
+        if "cell_guard" in expected:
+            if not actual["editable"]:
+                return False
+            try:
+                if _table_guard(actual["raw"], expected["cell_targets"]) != expected["cell_guard"]:
+                    return False
+            except (KeyError, IndexError):
+                return False
         if (expected["rows"], expected["columns"]) != (actual["rows"], actual["columns"]):
             return False
         if len(expected["cells"]) != len(actual["cells"]):
@@ -583,6 +728,9 @@ def _node_matches(expected, actual, objects):
                 return False
         return True
     if expected.get("text") != actual.get("text") or expected.get("bullet") != actual.get("bullet"):
+        return False
+    if ("preserved_list" in expected and expected["preserved_list"] !=
+            actual.get("raw", {}).get("paragraph", {}).get("bullet", {}).get("listId")):
         return False
     if "bullet_properties" in expected and not _subset(expected["bullet_properties"], actual.get("bullet_properties", {})):
         return False
@@ -684,6 +832,8 @@ def _compile(stage, document, tid, phase, image_uri=None):
     kind, i = stage["operation"], stage["index"]
     if kind == "insert_paragraphs":
         return _paragraph_requests(tid, nodes[stage["at"]]["start"], stage["new"])
+    if kind in {"delete_table", "delete_image_paragraph", "delete_empty_paragraph"}:
+        return [{"deleteContentRange": {"range": _range(tid, nodes[i]["start"], nodes[i]["end"])}}]
     if kind in {"delete_paragraphs", "replace_paragraphs", "move_paragraphs"}:
         first, end = stage["range"]
         start, stop = nodes[first]["start"], nodes[end - 1]["end"]
@@ -698,7 +848,14 @@ def _compile(stage, document, tid, phase, image_uri=None):
         return _paragraph_requests(tid, nodes[i]["start"], [target], insert=False,
                                    manage_bullets=stage["change_bullets"])
     if kind == "replace_text":
-        start = nodes[i]["start"] + stage["offset"]
+        source = nodes[i]
+        if "cell" in stage:
+            row, column, paragraph = stage["cell"]
+            table = source["raw"]["table"]
+            source_start = table["tableRows"][row]["tableCells"][column]["content"][paragraph]["startIndex"]
+        else:
+            source_start = source["start"]
+        start = source_start + stage["offset"]
         end = start + utf16_length(stage["text"])
         requests = []
         if stage["text"]:

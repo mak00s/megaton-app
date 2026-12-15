@@ -487,17 +487,32 @@ Planは本文を含む。ハッシュは認証署名ではないため、承認�
 対応操作（各操作の `id` は一意な英数字・ハイフン等）:
 - `insert_paragraphs`: `anchor`, `position=before|after`, `paragraphs`。各段落は文字列または
   `text/paragraph_style/text_style/bullet`。改行を含む本文は段落リストへ分ける。
-- `replace_text`: 箇条書きでない本文段落内の一意な `match` を `text` に置換する。
+- `replace_text`: 本文または既存の表のセルの1段落内で、一意な `match` を `text` に置換する。
   段落に複数の textRun があっても、対象が1つの run 内なら、その文字書式と URL リンクを引き継ぐ。
+  箇条書きのリスト設定は保持し、空の箇条書きになる置換は拒否する。
   `match` が空なら Plan 作成時に拒否する。置換後の `text` が空なら範囲を削除する。
   文字を挿入するだけなら `insert_text` を使う。改行、run をまたぐ一致、対象 run の未対応書式・文書内リンク、
   テキスト以外の要素を含む段落は拒否する。たとえばリンク付きの `旧版` を `最新版` に
   差し替えると、リンク先はそのまま引き継がれる。承認前に保存 Plan の
-  `plan.stages[].after[].runs` で各区間の文字・書式・リンク先を確認する。
+  `plan.stages[].after[].runs`（セルなら `after[].cells[row][column].paragraphs[paragraph].runs`）で
+  各区間の文字・書式・リンク先を確認する。
   読み戻しでは置換範囲の内外を検証し、範囲外への書式やリンクの漏れも検出する。
   更新前に保存した `replace_text` の Plan を適用するには再計画・再承認が必要。
+  セルのアンカーは `{"kind":"table_cell","fingerprint":"…","row":0,"column":1}`。
+  行・列および任意の `paragraph` は0始まり。選んだセルに複数段落がある場合は
+  `paragraph` が必須。fingerprint は選択したタブの `get_normalized_outline` から取得する。
+  同じ Plan で既存表の複数セルを編集する場合も元の fingerprint を使う。
+  表内の結合セル・ネスト表・テキスト以外の要素、同一 fingerprint の複数表は拒否する。
 - `insert_text`: 単一textRun段落内の `match`（省略時は段落全文）の直前/直後へ単一行 `text` を挿入。
 - `delete_paragraphs` / `replace_paragraphs`: `anchor` から `last` までの段落ブロック。
+- `delete_table`: `{"kind":"table","fingerprint":"…"}` で既存の本文の表を丸ごと削除する。
+  前後の段落は削除範囲に含めない。
+- `delete_image_paragraph`: `{"kind":"image","object_id":"…"}` で、単独のインライン画像と
+  改行だけの本文段落を削除する。
+- `delete_empty_paragraph`: `{"kind":"empty_paragraph","before":〈アンカー〉,"after":〈アンカー〉,"index":0}`。
+  前後の非空要素が一意で、間に既存の通常の空段落だけが並ぶ区間から、1段落を削除する。
+  区間に空段落が複数あるときは、区間内の0始まりの `index` が必須。
+  いずれの削除も本文末尾は対象外。画像・空段落では表などの構造要素に直前する改行の削除も拒否する。
 - `move_paragraphs`: `anchor/last/destination/position`。現在は非箇条書き・単一textRunの
   再現可能な書式のみ。mixed runs、特殊要素、末尾段落の削除・移動は拒否。
 - `style_paragraph`: `paragraph_style/text_style/bullet`。箇条書きはフラットなDISC preset。
