@@ -2519,18 +2519,28 @@ Official contracts: [AI performance](https://developers.google.com/search/blog/2
 The `megaton_lib.audit.providers.tag_config` provider exposes these operations:
 
 - `revise_extension_settings(config, extension_id, settings, expected_settings=...)`
-  plans a settings-only revision of an enabled extension head in the configured
-  property. Supply the serialized settings as text. The precondition and
+  plans a settings-only save and a separate revision of an enabled extension head
+  in the configured property. Supply the serialized settings as text. The precondition and
   readback compare the text exactly, and the settings are sent without
   reserialization. With `dry_run=False`, the result includes the verified fixed
-  revision ID.
+  revision ID. The first PATCH only updates settings and verifies the exact
+  text with the revision number unchanged. The second PATCH only requests a
+  revision and verifies the new fixed copy.
+  `allow_descriptor_fallback=True` adds one separately listed conditional
+  settings PATCH to the plan. It sends the existing delegate descriptor only
+  if the first PATCH returned successfully and the head still has exactly
+  the original settings under the original revision. It is off by default.
+  An optional `record(stage, details)` callback receives an
+  `extension_patch_response` event before the GET verification. The event
+  includes revision metadata, an update timestamp, and settings comparisons.
+  It omits the settings text, headers, and unrecognized response fields.
 - `add_library_extension_revision(config, library_id, revision_id, extension_id=...)`
   plans attachment of a fixed extension revision to a library assigned to a
   Development environment. An identical relationship is a no-op. A different
   revision of the same extension requires an explicit replacement operation.
 - `read_extension_library_state`, `plan_extension_library_update` and
   `apply_extension_library_update` support reviewed rollouts. The latter checks
-  the plan against fresh reads and, with `dry_run=False`, revises, attaches,
+  the plan against fresh reads and, with `dry_run=False`, saves, revises, attaches,
   optionally detaches a rule by its origin ID, builds, and verifies the result.
 
 The mutation functions default to `dry_run=True`. Plans contain full settings

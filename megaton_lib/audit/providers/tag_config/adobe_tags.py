@@ -184,12 +184,15 @@ def _reactor_request(
     url: str,
     *,
     json_body: dict[str, Any] | None = None,
+    single_attempt: bool = False,
 ) -> requests.Response:
     """Send a Reactor API request with 404 token-refresh retry."""
     headers = _get_auth_headers(config)
     kwargs: dict[str, Any] = {"headers": headers, "timeout": (10, 30)}
     if json_body is not None:
         kwargs["json"] = json_body
+    if single_attempt:
+        kwargs["allow_redirects"] = False
 
     def _request_label(raw_url: str) -> str:
         parsed = urlsplit(raw_url)
@@ -239,7 +242,7 @@ def _reactor_request(
     except requests.RequestException as exc:
         raise RuntimeError(f"Adobe Tags API {method} request failed for {url}: {exc}") from exc
 
-    if resp.status_code == 404 and _should_retry_404(config):
+    if not single_attempt and resp.status_code == 404 and _should_retry_404(config):
         kwargs["headers"] = _get_auth_headers(config)
         try:
             resp = _request_with_heartbeat("retry")
@@ -276,10 +279,12 @@ def _reactor_get(config: AdobeTagsConfig, endpoint: str, *, query: str = "") -> 
     return payload
 
 
-def _reactor_patch(config: AdobeTagsConfig, endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+def _reactor_patch(
+    config: AdobeTagsConfig, endpoint: str, payload: dict[str, Any], *, single_attempt: bool = False,
+) -> dict[str, Any]:
     """Send a PATCH request to the Reactor API."""
     url = _build_url(config, endpoint)
-    resp = _reactor_request(config, "PATCH", url, json_body=payload)
+    resp = _reactor_request(config, "PATCH", url, json_body=payload, single_attempt=single_attempt)
     if resp.status_code < 200 or resp.status_code >= 300:
         raise RuntimeError(
             f"Adobe Tags API PATCH failed: {resp.status_code} {resp.text}",
