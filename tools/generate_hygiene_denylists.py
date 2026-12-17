@@ -126,17 +126,16 @@ def _generate(args: argparse.Namespace) -> dict:
 
     identifiers_path = _private_path(args.identifiers)
     hygiene = runpy.run_path(str(CHECKER))
-    identifiers = set()
+    identifiers = []
     for number, line in enumerate(identifiers_path.read_text(encoding="utf-8").splitlines(), 1):
         identifier = line.strip()
         if not identifier:
             continue
-        if list(hygiene["_identifier_candidates"](identifier)) != [identifier]:
-            raise InputError(f"Invalid identifier on line {number}.")
-        identifiers.add(hygiene["_normalize_identifier"](identifier))
+        identifiers.append((number, identifier))
     if not identifiers:
         raise InputError("The identifier list is empty.")
 
+    identifier_count = len({hygiene["_normalize_identifier"](value) for _, value in identifiers})
     sets = {}
     key_checks = set()
     for name, path in sorted(key_paths.items()):
@@ -147,16 +146,24 @@ def _generate(args: argparse.Namespace) -> dict:
         if key_check in key_checks:
             raise InputError("Each set needs a distinct key.")
         key_checks.add(key_check)
-        tokens = sorted({hygiene["_token_mac"](identifier, key) for identifier in identifiers})
-        if len(tokens) != len(identifiers):
+        tokens = set()
+        for number, identifier in identifiers:
+            mac = hygiene["_token_mac"](identifier, key)
+            if not hygiene["_identifier_round_trips"](identifier, key, mac):
+                raise InputError(f"Invalid identifier on line {number}.")
+            tokens.add(mac)
+        if len(tokens) != identifier_count:
             raise InputError("Token count differs from the normalized identifier count.")
-        sets[name] = {"key_check": key_check, "tokens": tokens, "list_version": args.list_version,
+        sets[name] = {"key_check": key_check, "tokens": sorted(tokens), "list_version": args.list_version,
                       "retiring": False}
     return sets
 
 
 def _apply(args: argparse.Namespace) -> None:
-    path = Path(args.checker).resolve(strict=True)
+    path = Path(args.checker)
+    if path.is_symlink():
+        raise InputError("The checker update target must not be a symbolic link.")
+    path = path.resolve(strict=True)
     prefix, existing, suffix = _checker_data(path)
     incoming = _validated_sets(json.loads(Path(args.apply).read_text(encoding="utf-8"),
                                           object_pairs_hook=_unique_fields))

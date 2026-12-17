@@ -19,6 +19,8 @@ def _in_worktree(path: Path) -> bool:
 
 def _expected_set() -> bytes:
     directory = Path.home() / ".config" / "megaton-app"
+    if _in_worktree(Path(os.path.abspath(directory))) or _in_worktree(directory.resolve()):
+        raise ValueError
     key_file = Path(os.environ.get("REPOSITORY_HYGIENE_KEY_FILE") or directory / "repository-hygiene.key").expanduser()
     if _in_worktree(Path(os.path.abspath(key_file))) or _in_worktree(key_file.resolve()):
         raise ValueError
@@ -31,9 +33,10 @@ def _expected_set() -> bytes:
     if not stat.S_ISREG(mode) or _in_worktree(selector.resolve(strict=True)):
         raise ValueError
     value = selector.read_bytes()
-    if value.startswith(b"--") or not re.fullmatch(rb"[a-z0-9-]+\n?", value):
+    name = value.rstrip(b"\n")
+    if name == b"legacy" or value.startswith(b"--") or not re.fullmatch(rb"[a-z0-9-]+\n?", value):
         raise ValueError
-    return value.rstrip(b"\n")
+    return name
 
 
 if __name__ == "__main__":

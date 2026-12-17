@@ -168,13 +168,35 @@ def test_retiring_key_requires_permission_and_is_rejected_after_removal(repo, mo
     assert "denylist key does not match" in capsys.readouterr().out
     assert hygiene.main(["--allow-retiring-set"]) == 0
     assert "denylist set legacy; list version unversioned" in capsys.readouterr().out
-    assert hygiene.main(["--expect-set", "legacy"]) == 0
-    capsys.readouterr()
+    assert hygiene.main(["--expect-set", "legacy"]) == 1
+    assert "denylist key does not match" in capsys.readouterr().out
+    assert hygiene.main(["--expect-set", "legacy", "--allow-retiring-set"]) == 1
+    assert "denylist key does not match" in capsys.readouterr().out
     assert hygiene.main(["--summary-only", "--expect-set", "ci", "--allow-retiring-set"]) == 1
     assert capsys.readouterr().out == "Repository hygiene check failed.\n"
     monkeypatch.delitem(hygiene.DENYLISTS, "legacy")
     assert hygiene.main(["--allow-retiring-set"]) == 1
     assert "denylist key does not match" in capsys.readouterr().out
+
+
+def test_text_files_scan_only_contents_and_report_safe_locations(repo, capsys):
+    (repo / "a.txt").write_text(WORD)
+    draft = repo.parent / f"{WORD}.txt"
+    other = repo.parent / "other.txt"
+    draft.write_text("clean draft\n")
+    assert hygiene.main(["--text-file", str(draft)]) == 0
+    assert "specified text files" in capsys.readouterr().out
+
+    other.write_text(f"clean line\n{WORD}\n")
+    assert hygiene.main(["--text-file", str(draft), "--text-file", str(other)]) == 1
+    assert capsys.readouterr().out == (
+        "Repository hygiene check failed:\n- text file 2:2: forbidden private identifier\n"
+    )
+
+
+def test_text_file_read_error_omits_path(tmp_path, capsys):
+    assert hygiene.main(["--text-file", str(tmp_path / f"{WORD}.txt")]) == 1
+    assert capsys.readouterr().out == "Repository hygiene check failed:\n- cannot read text file 1\n"
 
 
 def test_summary_only_requires_expected_set_before_loading_key(monkeypatch, capsys):
@@ -310,6 +332,7 @@ def test_precommit_hook_blocks_staged_blob_before_commit(repo):
     with pytest.raises(subprocess.CalledProcessError) as error:
         _git(repo, "commit", "-qm", "blocked", REPOSITORY_HYGIENE_KEY=KEY,
              REPOSITORY_HYGIENE_KEY_FILE=os.environ[hygiene.KEY_FILE_ENV],
+             HOME=str(Path.home()),
              REPOSITORY_HYGIENE_PYTHON=sys.executable)
     output = error.value.stdout + error.value.stderr
     assert b"new.md:1: forbidden private identifier" in output
@@ -368,7 +391,7 @@ def test_hook_without_key_fails_closed(repo):
 
 @pytest.mark.parametrize("hook", ["pre-commit", "pre-push"])
 @pytest.mark.parametrize(("selector", "old_checker", "expected"), [
-    (None, False, 0), ("ci", False, 1), ("legacy", False, 0), ("", False, 1), ("ci", True, 0),
+    (None, False, 0), ("ci", False, 1), ("legacy", False, 1), ("", False, 1), ("ci", True, 0),
 ])
 def test_hooks_use_selector_or_allow_retiring_when_absent(
     repo, monkeypatch, hook, selector, old_checker, expected,
@@ -393,12 +416,18 @@ def test_hooks_use_selector_or_allow_retiring_when_absent(
 @pytest.mark.parametrize("hook", ["pre-commit", "pre-push"])
 @pytest.mark.parametrize("invalid", [
     "legacy set", "legacy\nci", "legacy\n\n", "--legacy", "selector-link", "relative-key", "linked-key",
+    "config-directory-link",
 ])
 def test_hooks_reject_unsafe_settings(repo, monkeypatch, hook, invalid):
     _install_fixture_hooks(repo)
     _git(repo, "remote", "add", "origin", str(repo))
     selector = Path.home() / ".config" / "megaton-app" / "repository-hygiene.set"
-    selector.parent.mkdir(parents=True)
+    if invalid == "config-directory-link":
+        selector.parent.parent.mkdir(parents=True)
+        selector.parent.symlink_to(repo, target_is_directory=True)
+        assert not selector.exists()
+    else:
+        selector.parent.mkdir(parents=True)
     if invalid == "relative-key":
         monkeypatch.setenv(hygiene.KEY_FILE_ENV, "a.txt")
     elif invalid == "linked-key":
@@ -407,7 +436,7 @@ def test_hooks_reject_unsafe_settings(repo, monkeypatch, hook, invalid):
         monkeypatch.setenv(hygiene.KEY_FILE_ENV, str(link))
     elif invalid == "selector-link":
         selector.symlink_to(repo / "a.txt")
-    else:
+    elif invalid != "config-directory-link":
         selector.write_text(f"{invalid}\n")
     result = subprocess.run(
         [str(repo / ".githooks" / hook)], cwd=repo, input="", capture_output=True, text=True,

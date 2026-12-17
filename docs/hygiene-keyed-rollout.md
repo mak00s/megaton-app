@@ -124,30 +124,39 @@ same-repository PR route if that requirement blocks their merges.
   Review and merge the checker and generator, updated hooks, CI's
   `--expect-set ci`, and this runbook while `DENYLISTS` contains only
   `legacy`. CI remains suspended pending its new set and key.
+  Immediately after the merge, pause pushes from each development clone
+  until it has incorporated `main` to update the hooks, refreshed
+  `origin/main`, and passed a local check with the expected checker SHA,
+  set and list version. With the pre-rollout hooks, pre-push fetches the
+  new checker and stops on `legacy` because it cannot opt in to the
+  retiring set. A stale pre-commit can still pass against an older
+  `origin/main`.
 - **6.2 — Generate from reviewed main.** Export the freshly reviewed
-  `main` SHA into a separate directory outside the development clones.
-  Use an export without active Git hooks. Run the generator there with
+  `main` SHA into an owner-only environment inaccessible to development
+  accounts, including accounts running Agents and development hooks.
+  Keep the private identifier list and all three keys there for generation
+  and verification. Run no development clone hooks in that environment.
+  Use an export without active Git hooks and run the generator with
   `python3 -I`. It loads its sibling checker from that export for MAC
   and identifier logic. Keep the generator, its checker, and their
   dependencies from the same reviewed SHA. Never use an unmerged
   worktree's generator or import its checker for private inputs.
   Prepare three distinct owner-controlled keys for `ci`, `dev-a` and
   `dev-b`, each destined only for its assigned location. Pass the private
-  inputs only to the isolated execution. Record the reviewed SHA and the
-  summary of set names, counts and list version. Take only the resulting
-  public JSON data into development.
-- **6.3 — PR B.** First update both clones to the reviewed hooks from
-  PR A and refresh `origin/main`. On each clone, record the checker SHA,
-  selected set and list version reported by a local check. An old hook
-  can ignore the selector or omit the permission needed by `legacy`.
-  Apply the JSON to the marked block, explicitly retaining `legacy`.
-  Review the PR for data-only changes. Before merging, use `git show`
-  to export the checker's file at PR B's tip as a **candidate data file**
-  into the isolated directory. Verify with PR A's reviewed generator
-  and checker there, supplying `--candidate` and `--keep-set legacy`.
-  Every fresh set must pass. Compare the diff outside the marked block
-  against reviewed main as part of PR B review. Verify again using a
-  candidate file exported from the merged `main` SHA.
+  inputs only to the isolated execution. Record the reviewed SHA and
+  return only the public JSON and a non-sensitive summary to development.
+  Provision the CI key in the GitHub environment and each development
+  key on its assigned machine. Keep the three keys together only inside
+  the owner-only environment.
+- **6.3 — PR B.** Apply the JSON to the marked block, explicitly retaining
+  `legacy`. Check that the PR B diff is confined to the marked block.
+  Before merging, export the checker at the candidate SHA with
+  `git show "${candidate_sha}:tools/check_repository_hygiene.py" > candidate-checker.py`.
+  Transfer that file to the owner-only environment as **data** and verify
+  it with PR A's reviewed tools using `--candidate` and
+  `--keep-set legacy`. Require a pass for every set. A verification pass
+  covers the marked block. Check the rest of the diff separately. Repeat
+  the export and verification for the merged `main` SHA.
 - **6.4 — Activate CI.** Install the CI key only in the environment as
   `REPOSITORY_HYGIENE_KEY`. Set the reviewed `HYGIENE_TRUSTED_ACTORS`
   repository Actions variable. These settings do not start a run.
@@ -171,7 +180,8 @@ same-repository PR route if that requirement blocks their merges.
 
 Between PR A and retirement, routine local checks allow `legacy` only
 where the fixed selector file is absent. A selector makes the hook
-require the named set. Record the keyed CI outage from deletion of the old
+require the named active set. The checker accepts a retiring key only with
+`--allow-retiring-set` and without an expected set. Record the keyed CI outage from deletion of the old
 repository secret through successful production verification, including how
 merges were decided during the outage.
 
@@ -179,8 +189,10 @@ merges were decided during the outage.
 
 Use UTF-8 for the private identifier list (one identifier per line) and key
 files (at least 32 bytes after trimming). Keep the private inputs and the
-new JSON output path outside the exported tree. Run this in the isolated
-reviewed export:
+new JSON output path outside the exported tree and inside owner-controlled
+storage. The tool rejects private inputs in the export it runs from.
+Enforce separation from other clones through owner-only storage and
+account permissions. Run this in the isolated reviewed export:
 
 ```sh
 python3 -I tools/generate_hygiene_denylists.py \

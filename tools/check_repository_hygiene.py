@@ -3,7 +3,8 @@
 Default mode checks tracked and nonignored untracked files. ``--staged`` checks
 the actual index blobs, not their working copies. ``--history`` also
 checks objects reachable from any ref or an explicit ``--history-oid``: file
-versions, paths, commit messages, author/committer identities and tags. Findings
+versions, paths, commit messages, author/committer identities and tags.
+``--text-file`` checks the contents of explicit draft files. Findings
 show their location by default. Use ``--summary-only`` for the outcome only.
 
 Each denylist set stores HMAC-SHA256 values for one private key. A plain hash
@@ -24,6 +25,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Callable
 
 
 KEY_ENV = "REPOSITORY_HYGIENE_KEY"
@@ -126,7 +128,7 @@ def load_key() -> bytes | None:
     return value.encode() if value else None
 
 
-def _is_forbidden(token: str) -> bool:
+def _matches_forbidden(token: str, key: bytes, macs: frozenset[str]) -> bool:
     """Match the token or any contiguous run of its ``. _ @ -`` separated parts.
 
     A denylisted word must also be caught inside compounds such as
@@ -134,31 +136,43 @@ def _is_forbidden(token: str) -> bool:
     domain inside a longer host name. Parts that are merely adjacent to other
     letters or digits (``elapsedMs``) are not split, which avoids false hits.
     """
-    if _KEY is None:
-        return False
-    cached = _TOKEN_CACHE.get(token)
-    if cached is not None:
-        return cached
     pieces = SEPARATOR_RE.split(token)
     words = range(0, len(pieces), 2)
-    result = False
     for start in words:
         if not pieces[start]:
             continue
         for end in words:
             if end < start or not pieces[end]:
                 continue
-            if _token_mac("".join(pieces[start:end + 1])) in _ACTIVE_TOKEN_MACS:
-                result = True
-                break
-        if result:
-            break
-    _TOKEN_CACHE[token] = result
-    return result
+            if _token_mac("".join(pieces[start:end + 1]), key) in macs:
+                return True
+    return False
 
 
-def _has_forbidden(text: str) -> bool:
-    return _KEY is not None and any(_is_forbidden(token) for token in _identifier_candidates(text))
+def _is_forbidden(token: str) -> bool:
+    if _KEY is None:
+        return False
+    if token not in _TOKEN_CACHE:
+        _TOKEN_CACHE[token] = _matches_forbidden(token, _KEY, _ACTIVE_TOKEN_MACS)
+    return _TOKEN_CACHE[token]
+
+
+def _has_forbidden(text: str, *, match_token: Callable[[str], bool] | None = None) -> bool:
+    if match_token is None:
+        if _KEY is None:
+            return False
+        match_token = _is_forbidden
+    return any(match_token(token) for token in _identifier_candidates(text))
+
+
+def _identifier_round_trips(identifier: str, key: bytes, mac: str) -> bool:
+    macs = frozenset({mac})
+
+    def match_token(token: str) -> bool:
+        return _matches_forbidden(token, key, macs)
+
+    return all(_has_forbidden(text, match_token=match_token)
+               for text in (identifier, f"before {identifier} after"))
 
 
 def _git_env() -> dict[str, str]:
@@ -177,11 +191,15 @@ def _git(*args: str) -> str:
 
 
 def _check_text(path: str, text: str) -> list[str]:
-    findings: list[str] = []
     private_path = _has_forbidden(path)
     label = "<redacted path>" if private_path else path
-    if private_path:
-        findings.append(f"{label}: forbidden path")
+    findings = [f"{label}: forbidden path"] if private_path else []
+    findings.extend(_check_text_contents(label, text))
+    return findings
+
+
+def _check_text_contents(label: str, text: str) -> list[str]:
+    findings: list[str] = []
     for line_number, line in enumerate(text.splitlines(), 1):
         if _has_forbidden(line):
             findings.append(f"{label}:{line_number}: forbidden private identifier")
@@ -391,7 +409,7 @@ def _run_checks(args: argparse.Namespace) -> int:
         name = matches[0] if matches else None
         if (name is None
                 or (expected is not None and name != expected)
-                or (DENYLISTS[name].get("retiring") and expected != name and not args.allow_retiring_set)):
+                or (DENYLISTS[name].get("retiring") and (expected is not None or not args.allow_retiring_set))):
             return _report_incomplete("denylist key does not match this repository's denylist",
                                       summary_only=args.summary_only)
         _KEY = key
@@ -404,8 +422,21 @@ def _run_checks(args: argparse.Namespace) -> int:
             return _report_incomplete("--history requires a full clone (fetch-depth: 0)",
                                       summary_only=args.summary_only)
         history = check_history(args.history_oid)
-    findings = check_index() if args.staged else check_tracked_files(include_untracked=True)
-    findings.extend(history)
+    if args.text_file:
+        findings = []
+        scope = "specified text files"
+        for number, path in enumerate(args.text_file, 1):
+            try:
+                contents = Path(path).read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                return _report_incomplete(f"cannot read text file {number}", summary_only=args.summary_only)
+            findings.extend(_check_text_contents(f"text file {number}", contents))
+    else:
+        scope = "index" if args.staged else "working tree (tracked and nonignored untracked files)"
+        findings = check_index() if args.staged else check_tracked_files(include_untracked=True)
+        findings.extend(history)
+        if args.history:
+            scope += " and full history"
 
     if findings:
         if args.summary_only:
@@ -417,9 +448,6 @@ def _run_checks(args: argparse.Namespace) -> int:
     if args.summary_only:
         print("Repository hygiene check passed.")
         return 0
-    scope = "index" if args.staged else "working tree (tracked and nonignored untracked files)"
-    if args.history:
-        scope += " and full history"
     print(f"Repository hygiene check passed ({scope}; {coverage})")
     return 0
 
@@ -427,6 +455,9 @@ def _run_checks(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--staged", action="store_true", help="check actual index blobs before commit")
+    parser.add_argument(
+        "--text-file", action="append", metavar="PATH", help="check draft contents without scanning the repository",
+    )
     parser.add_argument(
         "--history-oid", action="append", default=[], metavar="OID",
         help="include objects reachable from this full object ID in the history scan",
@@ -462,6 +493,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
+        if args.text_file and (args.staged or args.history or args.list_denylist_sets):
+            return _report_incomplete("--text-file cannot be combined with index, history or list scans",
+                                      summary_only=args.summary_only)
         if args.history_oid and (
             not args.history or any(not OID_RE.fullmatch(oid) for oid in args.history_oid)
         ):
