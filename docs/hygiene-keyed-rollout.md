@@ -43,8 +43,9 @@ including the `legacy` set, remain in Git history after retirement.
   3. Verify each machine with its expected set and record the set name
      and the reviewed `main` SHA it used.
 - Record the rollout as a migration until the retiring set is removed.
-  During migration, only local checks on machines still awaiting their
-  switch may accept the retiring set.
+  For routine checks during migration, only local checks on machines
+  still awaiting their switch may accept the retiring set. Step 7.5
+  uses a controlled before-and-after check to document retirement.
 - Isolation does not make CI a pre-publication control, and it does not make
   merging safe by itself. While no trusted check can be enforced, keep the
   existing independent review and decide each merge individually.
@@ -156,8 +157,11 @@ same-repository PR route if that requirement blocks their merges.
 ### 7.1 Generate and verify from reviewed main
 
 By default, generate and verify in an owner-only environment inaccessible
-to development accounts, such as a dedicated OS user. Keep the private
-identifier source and generation keys in that environment.
+to development accounts, such as a dedicated OS user. Keep the canonical
+identifier list and all three generation keys there, including after the
+rollout. The retention supports verification before and after retiring
+`legacy`, future key rotations and identifier updates. A compromise of
+that storage exposes the list and all three keys.
 
 Before placing any real inputs there, use dummy values to verify the
 boundary from the ordinary development account that runs automation.
@@ -178,13 +182,16 @@ supplies the MAC and identifier logic. Record the trusted SHA, set names,
 counts and list version. Return only the public JSON and a non-sensitive
 summary to development. The owner provisions the CI key in the GitHub
 environment and each machine's key on its assigned machine.
+After provisioning, remove handoff files and other temporary copies
+outside the owner-only environment. Keep the canonical inputs in the
+owner-only storage.
 
 #### Explicit owner exception
 
 A directory under the same account as development is an exception that
 requires an explicit owner decision. Record the decision and its reason
 before proceeding. Code running as that account can obtain **all three new
-keys at once** during generation. Deleting temporary copies cannot recover
+keys at once** while the temporary inputs are present. Deleting temporary copies cannot recover
 keys already obtained. Access to all three new keys is an additional
 exposure beyond the existing access to one old key.
 
@@ -195,15 +202,13 @@ If the owner approves this exception, use all of the following controls.
   the reviewed `main` SHA into a separate export. Keep the private
   inputs and output outside the export but within owner-controlled
   storage. Use `python3 -I` from the export and run no development hooks.
-- Keep the temporary key files in that location only for the rollout's
-  generation and verification. After installing the CI key in the
-  environment, remove its local file. Write each other machine's key
-  directly to that machine, then remove its temporary copy. The
-  generation host retains only its own assigned key, if any, at the
-  normal key location outside the temporary directory.
-- Return the identifier input to the owner's storage and remove the
-  temporary directory after provisioning and verification. Keep the
-  public JSON and non-sensitive summary where the review needs them.
+- Keep the temporary inputs available through both candidate verifications
+  in step 7.5, before and after the retirement PR merges. Provision each
+  key directly at its assigned destination.
+- After both verifications, remove the temporary key copies, return the
+  identifier input to owner-controlled storage and remove the temporary
+  directory. The generation host retains only its assigned installed key,
+  if any. Keep this same-account directory out of long-term storage.
 
 From a trusted clone, export the reviewed SHA with the shell's pipeline
 failure checking enabled. The example assumes `reviewed_export` is a new
@@ -261,14 +266,24 @@ rejection while keeping both keys on their assigned machines.
 
 ### 7.5 Retire legacy
 
-After all three locations work with their own sets, review and merge a
-data-only PR removing `legacy`. Apply the JSON with `--drop-set legacy`
-and verify the candidate before and after merging without a retirement
-exemption. Confirm rejection of the retired key once, then retire its
-files and backups under owner control.
+After all three locations work with their own sets, prepare a data-only PR
+removing `legacy`. Apply the JSON with `--drop-set legacy` and run
+`--verify --candidate` before and after merging, using the retained
+identifier list and all three active keys. Omit the retirement exemption.
 
-Between PR A and retirement, only local checks on machines awaiting
-their switch may use `legacy`. Leave the selector absent on those
+Immediately before the merge, use the reviewed `main` checker to scan a
+clean file under owner control with `--text-file` and `--allow-retiring-set`.
+Point `REPOSITORY_HYGIENE_KEY_FILE` at the old key. Unset
+`REPOSITORY_HYGIENE_KEY` and `REPOSITORY_HYGIENE_EXPECT_SET` and leave out
+`--expect-set`. Record the successful scan, selected `legacy` set and
+checker SHA. After the merge, use the new `main` checker with the same
+key file, clean file and settings. Record the new SHA and the key mismatch.
+This paired check distinguishes retirement from a missing key or a different
+expected-set setting. Then retire the old key files and backups under
+owner control.
+
+Between PR A and retirement, routine use of `legacy` is limited to local
+checks on machines awaiting their switch. Leave the selector absent on those
 machines until they switch. Once the selector is in place, the hook
 requires the named active set. The checker accepts a retiring key only
 with `--allow-retiring-set` and without an expected set. Record the keyed CI
@@ -318,8 +333,8 @@ a supplied key, it requires an exact match with the trusted checker.
 | 6. Dummy trials | Uses the synthetic `ci` set and dummy environment key during trials. Returns to suspended after cleanup. | No production CI or development keys are created for the trials. | Updated clones can still use `legacy` while the selector is absent. |
 | 7.1–7.2. Generate and merge PR B | Suspended until the production key is installed. | New keys are held in the owner-controlled generation location. | Local checks continue with `legacy`. |
 | 7.3. Activate CI | Eligible events require the production `ci` set. | CI key in the environment. Development keys await provisioning. | Local checks continue with `legacy` until the switch. |
-| 7.4. Switch development keys | Eligible events require the production `ci` set. | Each development key is installed on its assigned machine. Remove temporary copies and clean up the generation directory. | Each clone uses its own set after switching. |
-| 7.5. Retire legacy | Eligible events require the production `ci` set. | Assigned keys only after retirement. | Both clones use their own sets. Close the migration record after verifying rejection of the old key and the completion conditions above. |
+| 7.4. Switch development keys | Eligible events require the production `ci` set. | Each development key is installed on its assigned machine. Owner-only storage retains the verification inputs. Under the same-account exception, keep the temporary inputs through step 7.5. | Each clone uses its own set after switching. |
+| 7.5. Retire legacy | Eligible events require the production `ci` set. | The owner-only canonical inputs remain available. For the same-account exception, clean up the temporary inputs after retirement verification. | Both clones use their own sets. Close the migration record after verifying rejection of the old key and the completion conditions above. |
 
 ## Rotate one location or update the identifier list
 
@@ -338,14 +353,55 @@ The tag ancestry job runs after publication. It checks reachability from
 
 ## Publish PR bodies and comments
 
-Save the exact draft body or comment to a file and scan it with the
-reviewed checker using `hygiene_check --expect-set dev-a --text-file /path/to/draft.txt`,
-with the assigned set and actual path.
-For an authorized publication, pass that same file to the publishing
-command, for example with `--body-file /path/to/draft.txt`. After publication,
-retrieve the raw body or comment text and compare it with the checked file.
-Stop if they differ. Repeat the file check, publication and readback
-for every body edit and every new comment.
+Save the exact draft body or comment to a file. Use the reviewed
+`origin/main` checker and a valid local key at every stage. Stop
+publication if the draft passes only without a key.
+
+**Before PR A merges.** From the development clone, take the reviewed
+checker from `origin/main`. Use a new private temporary Git repository
+outside the clone, without hooks, and stage only the exact draft. In this
+example, `draft_repo` is a new absolute path outside the repository and
+`draft_file` is the absolute path to the draft.
+
+```bash
+(
+    set -eo pipefail
+    umask 077
+    checker=$(git show refs/remotes/origin/main:tools/check_repository_hygiene.py)
+    mkdir -m 700 "$draft_repo"
+    git -C "$draft_repo" init -q --template=
+    cp "$draft_file" "$draft_repo/draft.txt"
+    git -C "$draft_repo" -c core.hooksPath=/dev/null add -- draft.txt
+    git -C "$draft_repo" show :draft.txt | cmp - "$draft_repo/draft.txt"
+    cd "$draft_repo"
+    printf '%s\n' "$checker" | "${REPOSITORY_HYGIENE_PYTHON:-python3}" -I - --staged
+)
+```
+
+**After PR A merges, before that machine switches.** From the development
+clone, use the `hygiene_check` wrapper from [Publication Safety Checks](USAGE.md#publication-safety-checks).
+Run with the retiring key and omit the expected set in both the arguments
+and the environment.
+
+```sh
+(
+    unset REPOSITORY_HYGIENE_EXPECT_SET
+    hygiene_check --allow-retiring-set --text-file "$draft_file"
+)
+```
+
+**After that machine switches.** Use the same wrapper with the assigned set.
+
+```sh
+hygiene_check --expect-set "$assigned_set" --text-file "$draft_file"
+```
+
+For an authorized publication, pass the exact checked file to the
+publishing command with `--body-file`. Before PR A that file is
+`$draft_repo/draft.txt`. After publication, retrieve the raw body or
+comment and compare it with the checked file. Stop if they differ.
+Repeat the check, publication and readback for every body edit and
+every new comment.
 
 ## Stop if verification fails
 

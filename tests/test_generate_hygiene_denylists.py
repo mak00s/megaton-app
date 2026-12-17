@@ -91,37 +91,64 @@ def _write_candidate(path, sets, *, before=b"", after=b""):
                      + b"\n" + generate.END + b"\n" + after)
 
 
-def test_isolated_cli_generates_applies_and_verifies_data(inputs):
+@pytest.mark.parametrize("registered_names", [
+    ("legacy",),
+    ("legacy", "ci"),
+    ("legacy", "ci", "dev-a", "dev-b"),
+    ("ci", "dev-a", "dev-b"),
+], ids=["legacy-only", "trial-ci", "production-with-legacy", "production"])
+def test_isolated_cli_generates_applies_and_verifies_data(inputs, registered_names):
     tools_dir = inputs[0] / "tools"
     tools_dir.mkdir()
     generator = tools_dir / "generate_hygiene_denylists.py"
     generator.write_text(Path(generate.__file__).read_text())
     checker = tools_dir / "check_repository_hygiene.py"
-    checker.write_text(Path(hygiene.__file__).read_text())
+    initial = {}
+    for name in registered_names:
+        key = f"fixture-previous-{name}".encode()
+        initial[name] = {
+            "key_check": hygiene._token_mac(hygiene.KEY_CHECK_TEXT, key),
+            "tokens": [hygiene._token_mac("zzprevious", key)],
+            "list_version": None if name == "legacy" else "previous-version",
+            "retiring": name == "legacy",
+        }
+    source = Path(hygiene.__file__).read_bytes()
+    before, begin, block = source.partition(generate.BEGIN + b"\n")
+    _, end, after = block.partition(generate.END + b"\n")
+    assert begin and end
+    _write_candidate(checker, initial, before=before, after=after)
+
     command = [sys.executable, "-I", str(generator)]
     cwd = inputs[0]
     data = cwd.parent / "sets.json"
-    subprocess.run([*command, *_generate_args(inputs)], cwd=cwd, check=True, capture_output=True)
+    third_key = cwd.parent / "key-c"
+    third_key.write_text("fixture-charlie-" * 3)
+    generation_args = [*_arguments(inputs), "--key", f"dev-b={third_key}"]
+    subprocess.run(
+        [*command, *generation_args, "--output", str(data)], cwd=cwd, check=True, capture_output=True,
+    )
     candidate = cwd / "candidate.py"
     source = checker.read_bytes()
-    prefix, legacy, suffix = generate._checker_data(checker)
+    prefix, _, suffix = generate._checker_data(checker)
     assert source.startswith(prefix) and source.endswith(suffix)
+    retained = {"legacy": initial["legacy"]} if "legacy" in initial else {}
+    keep_args = ["--keep-set", "legacy"] if retained else []
     side_effect = cwd / "candidate-executed"
     code = f"\nfrom pathlib import Path\nPath({str(side_effect)!r}).touch()\nraise RuntimeError()\n".encode()
     candidate.write_bytes(source + code)
     subprocess.run(
-        [*command, "--apply", str(data), "--checker", str(candidate), "--keep-set", "legacy"],
+        [*command, "--apply", str(data), "--checker", str(candidate), *keep_args],
         cwd=cwd, check=True, capture_output=True,
     )
     applied_prefix, applied, applied_suffix = generate._checker_data(candidate)
     assert applied_prefix == prefix
     assert applied_suffix == suffix + code
-    assert applied == {**legacy, **json.loads(data.read_text())}
+    assert applied == {**retained, **json.loads(data.read_text())}
     result = subprocess.run(
-        [*command, *_arguments(inputs), "--verify", "--candidate", str(candidate), "--keep-set", "legacy"],
+        [*command, *generation_args, "--verify", "--candidate", str(candidate), *keep_args],
         cwd=cwd, check=True, capture_output=True, text=True,
     )
-    assert result.stdout == "ci: PASS\ndev-a: PASS\nlegacy: PASS\n"
+    assert result.stdout == "ci: PASS\ndev-a: PASS\ndev-b: PASS\n" + ("legacy: PASS\n" if retained else "")
     assert result.stderr == ""
     assert not side_effect.exists()
 

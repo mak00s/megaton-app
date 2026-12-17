@@ -1158,7 +1158,8 @@ and verify the candidate as data from the same trusted export.
 
 Check a draft before publishing it with `hygiene_check --expect-set dev-a --text-file /path/to/draft.txt`.
 Use the site's assigned set name and repeat `--text-file` for multiple drafts. It scans contents only.
-This command is available once the checker with `--text-file` is merged and `origin/main` is refreshed.
+Use this form after switching to the assigned set. Follow the draft checks
+for earlier stages in the [rollout procedure](hygiene-keyed-rollout.md#publish-pr-bodies-and-comments).
 
 The installer preserves custom hook setups; integrate the checks manually if it
 refuses. `core.hooksPath=.githooks` is local config and must be installed in each
