@@ -81,7 +81,7 @@ and this runbook. The registry must contain only `legacy` at this point.
 Leave the existing `legacy` data as-is and keep real keys and MACs of the
 new private list out of PR A.
 Keep the key-free checks active. Keyed CI stays suspended until a matching
-No `ci` set or CI key exists yet. Treat an unconfigured, skipped or unrun
+`ci` set and key are present. Treat an unconfigured, skipped or unrun
 keyed check as unverified.
 
 After the merge, pause pushes from each development clone until it has
@@ -101,12 +101,19 @@ A stale pre-commit can still pass against an older `origin/main`.
    `--keep-set legacy`, verify the exported candidate with
    `--verify --candidate`, and confirm that the diff is confined to the
    marked block. Merge the trial PR while the environment secret is absent.
-   Verify the merged candidate and record the missing-key trial on its push.
+   Verify the merged candidate. On the push from this merge, the scan step
+   must run with an empty key and both jobs must fail. Do not install the
+   dummy key until this failure is recorded. A skipped keyed job or a
+   missing result job fails the trial.
 3. Install the dummy key as the environment secret `REPOSITORY_HYGIENE_KEY`.
-   The settings change does not trigger a run. Use an approved `main`
-   update for the clean control. After it passes, run the environment and
-   result-job trials. Run the HMAC detection trial last with the same dummy
-   key and synthetic `ci` set.
+   The settings change does not trigger a run, and direct pushes to `main`
+   are blocked. For the clean control, merge a harmless documentation-only
+   PR through the normal checks, independent review and approval, and
+   record the new push SHA and both job conclusions. After it passes, run
+   the environment and result-job trials. Use a second harmless PR merge
+   for the cancellation trial. Run the HMAC detection trial last with the
+   same dummy key and synthetic `ci` set. Invented identifiers are single
+   long words without separators that cannot occur in the private list.
 4. After the trials, delete the dummy environment secret, close any open
    trial PRs, delete their branches and tags, and confirm the cleanup.
    Leave the synthetic `ci` set in `main` until PR B replaces it with
@@ -125,10 +132,10 @@ deployment rule outcome. Record explicitly when a run or a SHA is absent.
 
 | Trial | Expected result and evidence |
 | --- | --- |
-| Missing key | The approved push that installs the synthetic `ci` set fails before the dummy secret is installed. Before the push-only change, a `main` push was observed to skip the keyed job because of the variable condition. With the push-only workflow, the scan should run with an empty key and fail. Record whether the keyed job failed or was skipped. The result job must fail if it runs. |
+| Missing key | On the approved push that installs the synthetic `ci` set, before the dummy secret is installed, the scan step runs with an empty key and both jobs fail. A skipped keyed job or an absent result job fails the trial. This run also serves as the failed-scan evidence for the result job. |
 | Clean control | With the synthetic `ci` set on `main` and the matching dummy key in the environment, both jobs succeed on an approved `main` update. Both reported SHAs match the push SHA. |
 | Non-main environment access | On a trial branch, add a probe workflow targeting the environment on branch and tag pushes. Use a trial tag pointing to the branch commit containing the probe. The probe logs only whether the dummy secret is present. For each push, record whether GitHub blocks the job or gives it an empty secret. A present value fails the trial. The key-free ancestry job should reject the tag if its commit is outside `main` history. Delete the trial branch and tag and confirm their removal before the HMAC trial. |
-| Failure, cancellation or no run | The result job succeeds only for a successful keyed job. Record the result job on a failed scan, and record whether GitHub cancels the result job or runs it and reports failure when the keyed job is cancelled. If the workflow does not run, there is no successful result. |
+| Failure, cancellation or no run | The result job succeeds only for a successful keyed job. Use the missing-key run as the failed-scan record. For cancellation, cancel the keyed job on a run started by a separate harmless PR merge, and record whether GitHub cancels the result job or runs it and reports failure. If the workflow does not run, there is no successful result. |
 | Synthetic HMAC identifier | Merge a harmless change containing an invented identifier from the synthetic `ci` set via an approved PR. On the resulting `main` push, both jobs fail, and both reported SHAs match the push SHA. Keep all checker changes out of this trial. |
 
 The HMAC trial's identifier stays in `main` history, so keyed scans
@@ -241,8 +248,10 @@ Repeat the export and verification for the merged `main` SHA.
 ### 7.3 Activate CI
 
 Install the CI key only in the environment as `REPOSITORY_HYGIENE_KEY`.
-Use an approved `main` update to trigger a push run and verify that both
-jobs succeed. Compare the trusted and scanned SHAs with the push SHA.
+Installing the secret does not trigger a run. Merge a harmless
+documentation-only PR through the normal checks, independent review and
+approval, then verify that both jobs succeed on the resulting push.
+Record the push SHA and compare it with the trusted and scanned SHAs.
 CI requires the production `ci` set and rejects the `legacy` key.
 
 ### 7.4 Switch one development machine at a time
