@@ -6,6 +6,8 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 - Record zero-row report `save_sheet` calls as `skipped_write` with note
   `empty_dataframe` and `rows: null`. The megaton call and return value stay the same.
+  Behavior change: the empty table is no longer cached for validation, so a later
+  `open_sheet_df` in the same run returns the rows still on the sheet instead of an empty table.
 
 - Extend reviewed Docs replacements to existing table cells and list paragraphs.
   Add guarded deletion of body tables, standalone image paragraphs and blank
