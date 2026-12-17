@@ -37,6 +37,13 @@ from .adobe_tags import (
     remove_library_resources,
     sync_property,
 )
+from .extension_workflow import (
+    add_library_extension_revision,
+    apply_extension_library_update,
+    plan_extension_library_update,
+    read_extension_library_state,
+    revise_extension_settings,
+)
 from .gtm import export_container, fetch_gtm_mapping, parse_regex_table_variable, sync_container
 from .sync import (
     apply_custom_code_tree,
@@ -61,6 +68,11 @@ from .workspace import (
 )
 
 __all__ = [
+    "add_library_extension_revision",
+    "apply_extension_library_update",
+    "plan_extension_library_update",
+    "read_extension_library_state",
+    "revise_extension_settings",
     "adobe_tags_output_root",
     "account_token_cache_file",
     "analysis_tags_workspace_main",
