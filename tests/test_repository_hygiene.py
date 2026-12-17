@@ -19,15 +19,22 @@ END = "-----END " + "PRIVATE KEY-----"
 DOMAIN = "zz-private.example"
 
 
+def _denylist_set(key, *identifiers):
+    return {
+        "key_check": hygiene._token_mac(hygiene.KEY_CHECK_TEXT, key),
+        "tokens": frozenset(hygiene._token_mac(identifier, key) for identifier in identifiers),
+    }
+
+
 @pytest.fixture(autouse=True)
 def denylist(monkeypatch):
     key = KEY.encode()
+    legacy = _denylist_set(key, WORD, DOMAIN)
     monkeypatch.setenv(hygiene.KEY_ENV, KEY)
     monkeypatch.delenv(hygiene.KEY_FILE_ENV, raising=False)
     monkeypatch.setattr(hygiene, "_KEY", key)
-    monkeypatch.setattr(hygiene, "FORBIDDEN_TOKEN_MACS",
-                        {hygiene._token_mac(WORD, key), hygiene._token_mac(DOMAIN, key)})
-    monkeypatch.setattr(hygiene, "KEY_CHECK_MAC", hygiene._token_mac(hygiene.KEY_CHECK_TEXT, key))
+    monkeypatch.setattr(hygiene, "DENYLISTS", {"legacy": legacy})
+    monkeypatch.setattr(hygiene, "_ACTIVE_TOKEN_MACS", legacy["tokens"])
     monkeypatch.setattr(hygiene, "_TOKEN_CACHE", {})
 
 
@@ -66,7 +73,88 @@ def repo(tmp_path, monkeypatch):
 
 def test_clean_history_passes(repo, capsys):
     assert hygiene.main(["--history"]) == 0
-    assert "full history" in capsys.readouterr().out
+    assert capsys.readouterr().out == (
+        "Repository hygiene check passed (working tree (tracked and nonignored untracked files)"
+        " and full history; identifiers and secrets; denylist set legacy)\n"
+    )
+
+
+@pytest.fixture
+def separate_denylists(monkeypatch):
+    monkeypatch.setattr(hygiene, "DENYLISTS", {
+        "dev-b": _denylist_set(b"second-test-key", DOMAIN),
+        "dev-a": _denylist_set(KEY.encode(), WORD, "zzfixture"),
+    })
+
+
+def test_switching_keys_scans_only_the_matching_set(repo, separate_denylists, monkeypatch, capsys):
+    (repo / "a.txt").write_text(DOMAIN)
+    assert hygiene.main([]) == 0
+    assert "denylist set dev-a" in capsys.readouterr().out
+
+    monkeypatch.setenv(hygiene.KEY_ENV, "second-test-key")
+    assert hygiene.main([]) == 1
+    assert "forbidden private identifier" in capsys.readouterr().out
+
+    (repo / "a.txt").write_text(WORD)
+    assert hygiene.main(["--summary-only"]) == 0
+    assert capsys.readouterr().out == "Repository hygiene check passed.\n"
+    monkeypatch.setenv(hygiene.KEY_ENV, KEY)
+    assert hygiene.main([]) == 1
+    assert "forbidden private identifier" in capsys.readouterr().out
+
+
+def test_key_match_checks_all_sets_and_rejects_unknown_key(
+    repo, separate_denylists, monkeypatch, capsys,
+):
+    original_compare = hygiene.hmac.compare_digest
+    compared = []
+
+    def compare(mac, key_check):
+        compared.append(key_check)
+        return original_compare(mac, key_check)
+
+    monkeypatch.setattr(hygiene.hmac, "compare_digest", compare)
+    monkeypatch.setenv(hygiene.KEY_ENV, "second-test-key")
+    assert hygiene.main([]) == 0
+    expected_checks = [entry["key_check"] for entry in hygiene.DENYLISTS.values()]
+    assert compared == expected_checks
+    capsys.readouterr()
+
+    compared.clear()
+    monkeypatch.setenv(hygiene.KEY_ENV, "no-matching-test-key")
+    assert hygiene.main([]) == 1
+    assert compared == expected_checks
+    assert "denylist key does not match this repository's denylist" in capsys.readouterr().out
+
+
+def test_key_matches_multiple_sets_fails_closed(repo, monkeypatch, capsys):
+    legacy = hygiene.DENYLISTS["legacy"]
+    monkeypatch.setitem(hygiene.DENYLISTS, "dev-a", legacy)
+    assert hygiene.main([]) == 1
+    assert "matches multiple denylist sets" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("args", "message"), [
+    ([], "Repository hygiene check failed:\n- denylist set dev-b is empty\n"),
+    (["--summary-only"], "Repository hygiene check failed.\n"),
+    (["--list-denylist-sets"], "Repository hygiene check failed:\n- denylist set dev-b is empty\n"),
+])
+def test_empty_set_is_rejected_before_key_loading(
+    separate_denylists, monkeypatch, capsys, args, message,
+):
+    monkeypatch.setitem(hygiene.DENYLISTS["dev-b"], "tokens", frozenset())
+    monkeypatch.setattr(hygiene, "load_key", lambda: pytest.fail("must reject the empty set first"))
+    assert hygiene.main(args) == 1
+    assert capsys.readouterr().out == message
+
+
+def test_list_sets_prints_only_names_and_counts_without_loading_key(
+    separate_denylists, monkeypatch, capsys,
+):
+    monkeypatch.setattr(hygiene, "load_key", lambda: pytest.fail("listing must not load the key"))
+    assert hygiene.main(["--list-denylist-sets"]) == 0
+    assert capsys.readouterr().out == "dev-a: 2\ndev-b: 1\n"
 
 
 def test_summary_only_reports_clean_scan(repo, capsys):
@@ -139,13 +227,11 @@ def test_index_check_ignores_unstaged_private_edits(repo):
 
 
 def _write_fixture_checker(repo):
-    import re
-
     (repo / "tools").mkdir()
     code = Path(hygiene.__file__).read_text()
-    code = re.sub(r'KEY_CHECK_MAC = "[a-f0-9]+"', f'KEY_CHECK_MAC = "{hygiene.KEY_CHECK_MAC}"', code)
-    code = re.sub(r'FORBIDDEN_TOKEN_MACS = \{.*?\n\}',
-                  'FORBIDDEN_TOKEN_MACS = ' + repr(hygiene.FORBIDDEN_TOKEN_MACS), code, flags=re.DOTALL)
+    start = code.index("\nDENYLISTS = ")
+    end = code.index("\nTOKEN_RE = ", start)
+    code = code[:start] + f"\nDENYLISTS = {hygiene.DENYLISTS!r}\n" + code[end:]
     (repo / "tools/check_repository_hygiene.py").write_text(code)
     _git(repo, "add", "tools/check_repository_hygiene.py")
     _git(repo, "commit", "-qm", "trusted checker")
@@ -418,8 +504,9 @@ def test_denylist_is_not_recoverable_as_plain_hashes():
     import hashlib
 
     plain = hashlib.sha256(WORD.encode()).hexdigest()
-    assert plain not in hygiene.FORBIDDEN_TOKEN_MACS
-    assert hygiene._token_mac(WORD, b"other-key") not in hygiene.FORBIDDEN_TOKEN_MACS
+    tokens = hygiene.DENYLISTS["legacy"]["tokens"]
+    assert plain not in tokens
+    assert hygiene._token_mac(WORD, b"other-key") not in tokens
 
 
 def test_history_requires_full_clone(repo, tmp_path_factory, monkeypatch, capsys):

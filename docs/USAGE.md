@@ -1127,6 +1127,8 @@ hygiene_check
 hygiene_check --staged
 # Review history and metadata locally with the tracked version.
 hygiene_check --history
+# List the published set names and identifier counts without loading a key.
+hygiene_check --list-denylist-sets
 ```
 
 The installed pre-commit hook checks the actual index, not working copies.
@@ -1140,6 +1142,11 @@ published `main` version before push. Both hooks require the correct local key
 and pre-push requires a full clone. Never use `--allow-missing-key` or
 `--no-verify` for publication. Set `REPOSITORY_HYGIENE_PYTHON` to select a local
 Python interpreter. The checker uses only the standard library.
+
+Use the key assigned to this location. The checker selects its matching
+denylist set automatically and names that set in the default success output.
+Recheck the set name after a key change. Use the counts to verify that all
+sets have the same number of entries when updating the denylist.
 
 The installer preserves custom hook setups; integrate the checks manually if it
 refuses. `core.hooksPath=.githooks` is local config and must be installed in each

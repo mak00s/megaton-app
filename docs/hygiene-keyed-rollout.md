@@ -18,6 +18,11 @@ includes hooks from the working branch. Separating the CI key does not close
 that local disclosure path. Closing it requires moving private-identifier
 checking outside the developer's authority, which is outside this rollout.
 
+Separate keys let the owner retire or rotate one location's key without
+interrupting the other locations. Anyone who obtains any one key can still
+test guesses against its published denylist MACs. Previously published MACs,
+including the `legacy` set, remain in Git history after retirement.
+
 ## What may be claimed, and when
 
 - Say that the CI key is isolated only after both the `main` protection and
@@ -116,62 +121,48 @@ the trusted main jobs and blocks access by other refs.
 Run the clean and new-head trials before introducing synthetic findings.
 Close trial PRs and delete trial branches and tags before unrelated scans.
 The scanner covers all fetched history. Decide whether to require the result
-job only after production is verified in step 6, because sub-step 6.3 expects
-that job to fail on the MAC update PR. If the owner then elects to require it, verify it against the current PR head while keeping existing
+job only after production is verified in step 6. If the owner elects to
+require it, verify it against the current PR head while keeping existing
 required checks. Forks and unlisted participants need a reviewed
 same-repository PR route if that requirement blocks their merges.
 
-## Activate the new key after the dummy trials pass
+## Step 6. Activate separate keys after the dummy trials pass
 
-6. Switch to a new key in separate, recorded sub-steps.
-   1. Remove the synthetic checker, the trial workflow wiring and the dummy
-      secret, close trial PRs, delete trial branches and tags, and confirm
-      each removal. `main` now holds the production workflow and the checker
-      with the old MACs. Confirm again that the `main` protection and the
-      environment restriction are effective.
-   2. Generate a new key under owner control and place it only in the
-      environment under `REPOSITORY_HYGIENE_KEY`. Keep key material and
-      input identifiers out of Git and logs. The repository secret stays
-      absent.
-   3. Prepare the matching key-check and denylist MACs from the authorized
-      private source and open the reviewed MAC update PR. Its keyed run uses
-      the checker on `main`, which still has the old MACs, with the new key.
-      It must reach the scan step and must not succeed. The keyed log gives
-      one line for every failure, so it does not show the cause. The owner
-      takes the mismatch evidence locally instead: with the new key and the
-      checker still on `main`, the default output reports that the key does
-      not match the denylist. Record that message, not the key. The key-free
-      checks decide this merge, so the result job must not be a required
-      check yet.
-   4. Merge the MAC update. The keyed run for that `main` push must succeed.
-      Compare the merged MACs with the reviewed generated output so that a
-      missed denylist entry is noticed.
-   5. Update the local key files on both machines in coordination with the
-      published checker, then confirm a clean same-repository PR run for the
-      expected SHA before resuming publication.
+- **6.1** Remove the synthetic checker, trial workflow wiring and dummy
+  secret. Close trial PRs, delete trial branches and tags, and confirm each
+  removal. Verify that `main` once again holds the production workflow and
+  that branch protection and the environment restriction are effective.
+- **6.2** Under owner control, generate three independent keys, one each for
+  CI and the two development machines. Generate and keep each key where it
+  will be used. For CI, keep the value under owner control until installing
+  it as the environment secret. Keep each development key on its own machine
+  and never copy keys between locations. From the same authorized private
+  identifier source, generate a key-check MAC and the complete denylist MACs
+  for each key. Only the generated MACs go into Git.
+- **6.3** Review and merge a PR that retains the existing `legacy` set and
+  adds the three new sets, for example `ci`, `dev-a` and `dev-b`. Run
+  `python3 tools/check_repository_hygiene.py --list-denylist-sets` and
+  confirm visually that all sets have the same count. Compare each generated
+  set with its reviewed source output as well. Equal counts alone cannot
+  establish that the input identifiers were identical. The local hooks can
+  still use `legacy` during this stage. Real keyed CI is still unavailable.
+- **6.4** With synthetic keys in a local test, confirm that a key matching
+  none of the sets fails. Then install the CI key only as the environment
+  secret `REPOSITORY_HYGIENE_KEY`. Keep the repository secret absent. Confirm
+  a successful keyed run for the current `main` SHA and a clean eligible PR.
+- **6.5** Replace the key file on one development machine at a time. On each,
+  run the publication checks with the published checker and confirm that the
+  default output reports the expected set. Record the `main` SHA for each
+  location and verify that CI and both machines use the same published
+  checker, each with the set matching its own key.
+- **6.6** Once all three locations pass with their new keys, review and merge
+  a PR that removes `legacy`. Retire the old key everywhere and keep no
+  backup copies of the old key files. Verify a fresh CI run and local checks
+  after removal.
 
-Key and denylist versions during step 6:
-
-- Confirm again that the `main` protection is effective before placing the
-  real key. This is a condition for step 6, not only a prerequisite.
-- The checker carries a key-check MAC of a fixed, non-sensitive test value.
-  A key that does not match the checker's MACs makes the scan fail, so a
-  mismatched key and denylist must never report success. In CI, sub-steps
-  6.3 and 6.4 give the expected failure and the expected success. On each
-  machine, run the published checker once before and once after its key
-  file is updated and record the same pair of outcomes.
-- From placing the new key until the MAC update is merged and both machines
-  are updated, treat the keyed scan as "not established". Resume only after
-  CI and both machines are confirmed to use the same key and the same
-  published checker (record the `main` SHA each one used). One key is shared
-  because the checker embeds a single MAC set, and any key that matches a
-  published MAC set is enough to test guesses against the denylist. Separate
-  keys per place would publish more MAC sets without protecting the list. The
-  local copies therefore remain the residual risk described at the top, and
-  the isolation claim covers only how GitHub hands the key to jobs.
-- Record the start of the keyed CI outage when the old secret is deleted.
-  When production is verified, add the end of the outage and how merges
-  were decided during it. History already published cannot be withdrawn.
+Record the start of the keyed CI outage when the old secret is deleted.
+When production is verified, record the end of the outage and how merges
+were decided during it.
 
 Local test results cover the checker and the workflow wiring only. CI
 isolation and required-check behavior are established by the trials above.
@@ -179,8 +170,22 @@ isolation and required-check behavior are established by the trials above.
 | Stage | Keyed CI | Location of the real CI key | Local coverage |
 | --- | --- | --- | --- |
 | Before step 2 | Old runs can use the repository key from any branch. | Old repository secret. | Existing local checker and key. |
-| Step 2 until production is verified in step 6 | Real keyed CI is unavailable. Only synthetic scans run during dummy trials. | Absent from GitHub after deletion. At activation the new key is installed in the environment only. | Local keyed checks continue with the existing key and matching checker. Pause publication when switching both clones to the new key and checker. |
-| Production verified | Eligible `main` and PR runs use the new environment key. | Environment only. | Both clones use the new key and published checker. |
+| Step 2 through 6.3 | Real keyed CI is unavailable. Only synthetic scans run during dummy trials. | Absent from GitHub after deletion. | Both clones use `legacy` with the published checker. |
+| Steps 6.4–6.5 | Eligible `main` and PR runs use the new CI set. | Environment only. | Each clone moves from `legacy` to its own set independently. |
+| Step 6.6 complete | Eligible `main` and PR runs use the CI set. | Environment only. | Both clones use their own sets. The checker no longer accepts the old key. |
+
+## Rotate one location or update the identifier list
+
+To rotate one location, generate a new key and a new set for that location.
+Review and merge a PR adding the replacement under a distinct name while
+retaining the old set. Switch only that location's key, verify its scan with
+the published checker, then review and merge removal of its old set. The other
+locations continue using their own keys and sets.
+
+When adding a private identifier, regenerate its MAC in **every** active set
+from the same authorized private source. A location with a missing MAC will
+miss the identifier. Use `--list-denylist-sets` to compare counts and review
+the generated output for each set before merging.
 
 The tag ancestry job runs after publication. It checks reachability from
 `main` without a key. It does not establish the scan result of a commit.
@@ -192,5 +197,3 @@ treat keyed CI as unestablished and pause the rollout. The owner decides how
 to recover. Keep the old repository secret absent. A same-name check that
 allows merging is evidence about merge enforcement for the owner to record
 and consider separately.
-
-Previously published MACs remain in Git history after rotation.

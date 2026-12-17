@@ -6,8 +6,8 @@ checks objects reachable from any ref or an explicit ``--history-oid``: file
 versions, paths, commit messages, author/committer identities and tags. Findings
 show their location by default. Use ``--summary-only`` for the outcome only.
 
-The denylist is stored as HMAC-SHA256 values under a private key, because a
-plain hash of a short word is recovered by brute force in well under a second.
+Each denylist set stores HMAC-SHA256 values for one private key. A plain hash
+of a short word could be recovered by brute force in well under a second.
 The key comes from ``REPOSITORY_HYGIENE_KEY`` (CI secret), from the file named
 by ``REPOSITORY_HYGIENE_KEY_FILE``, or from
 ``~/.config/megaton-app/repository-hygiene.key``. Without the key the
@@ -33,39 +33,43 @@ DEFAULT_KEY_FILE = Path.home() / ".config" / "megaton-app" / "repository-hygiene
 KEY_CHECK_TEXT = "megaton-app repository hygiene key check"
 MAX_HISTORY_BLOB_BYTES = 5 * 1024 * 1024
 OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
-KEY_CHECK_MAC = "710186edca67cc8a71d72d9b22496e2300ec8f89810b945946f252216cbef530"
 
-# HMAC-SHA256(key, casefolded identifier). Useless for recovery without the key.
-FORBIDDEN_TOKEN_MACS = {
-    "00d683982472ee75220d269c9b335bf5c001fc3c5e15571fe17aaed95d45e987",
-    "1528aa0e824fa768b195dcc734cd164faa3c32456de27c4dcb825a4878096a84",
-    "19b13b141b9edc9832efc1e0912dad383367227e7fb33f744dfc9d54bc682ba3",
-    "1ebf8127ef4680d2f27ca80c0fde7121bc41e6051d68f86f6bccbc029c19c644",
-    "2101e814485d3b3c1dbb4f4601391b42757a26c1d6cb7951ee3d1e777b10988f",
-    "3ab2d2a1a490114e2339dbe38b6b3704cf49bae8c8553ab0bd2300618b8a623f",
-    "3bb46605b859593c14f6c1c37fb7ad3db32e4591eef1def69d4130021faa7870",
-    "5420cec1ed3ef3b6e6f37a79cb0e09247e8f1cc4386c6f7367eb2b672581e998",
-    "589e5144d0ed96a2dedbe31dc51b2587686f21f5a1a9dac9a6a1643acc39090e",
-    "62150a034a779f2c70cc76dda251f7b04cbae96cdbb32fde70eae3c92206974a",
-    "6c440357dffda95efeeeee37d82b343f4198f22198c98b7e9d277985c43959f5",
-    "79fa4688e897f2e81ecb78bf206d72e49b395cb2ef2ac984ca758d1c72744ea8",
-    "865e5ab005880c48766220707df4f29418a91aeb827ec54d8f4aa4824222729f",
-    "8b744091617a4c046e948facc19d54546873160264c72d2aeb004b9475e36cc9",
-    "90281e39ac25d5a5677a713bab2b424a0c595624d646477205c4e079b9c76ef7",
-    "91eefd5f4a271f59d8604d6fcd1ef04a27d428fea1434935acc47dbda1c2c715",
-    "b4e33dda23edc7ee446c8edbc0bf2075dc6fcaff1e85cdd76882198a747ee7d2",
-    "b9da3bc8cd7e3c097bff96362199b5cf8c43befd9801e7b10ea4aebe2ba51b32",
-    "be5bf96ef518305eb8f982f9aecb2fb5cd221f91593f958c6949a04348d5a6be",
-    "c35c70fcf730603961909c4887823a7876c9250e4e7dd7d80e0e41785dff5d67",
-    "ca1d7a07ce1024a686ba27bd52495507f648c306999d0ca40368607a3f9145fc",
-    "d55ca91acf87c0505d7b9165d00193c95f43b84abefe988e42971335c1266cb5",
-    "d93153c8003b57d92966c71be519341282fcb1f0b23dad07db0e9fac4900ca48",
-    "da82f67d16b70bee1848a9700366c17c86c7717ea9e243dd82cc88d23b79835e",
-    "e494bbf0186952d348d31357324db8b81fa95009ccc45cc30952600dbc091942",
-    "e5714b410246a2583179812f3f4256a04ad55b1ad27a554de84892ffa91c9d2e",
-    "efd97f27326eca900b97ac246db8e06d62d02cd4505d215b243955e4ecedc031",
-    "f2bd9d1d446ba94b77e8e041119078d0ae9a2df58d25faaa081f458a969b2dff",
-    "f34c3acbc20cccb8b236d7d2b2ee8ddc31759f51fe2157a76cc31f5868057b93",
+# HMAC-SHA256 values of the fixed key check and the casefolded identifiers.
+DENYLISTS = {
+    "legacy": {
+        "key_check": "710186edca67cc8a71d72d9b22496e2300ec8f89810b945946f252216cbef530",
+        "tokens": frozenset({
+            "00d683982472ee75220d269c9b335bf5c001fc3c5e15571fe17aaed95d45e987",
+            "1528aa0e824fa768b195dcc734cd164faa3c32456de27c4dcb825a4878096a84",
+            "19b13b141b9edc9832efc1e0912dad383367227e7fb33f744dfc9d54bc682ba3",
+            "1ebf8127ef4680d2f27ca80c0fde7121bc41e6051d68f86f6bccbc029c19c644",
+            "2101e814485d3b3c1dbb4f4601391b42757a26c1d6cb7951ee3d1e777b10988f",
+            "3ab2d2a1a490114e2339dbe38b6b3704cf49bae8c8553ab0bd2300618b8a623f",
+            "3bb46605b859593c14f6c1c37fb7ad3db32e4591eef1def69d4130021faa7870",
+            "5420cec1ed3ef3b6e6f37a79cb0e09247e8f1cc4386c6f7367eb2b672581e998",
+            "589e5144d0ed96a2dedbe31dc51b2587686f21f5a1a9dac9a6a1643acc39090e",
+            "62150a034a779f2c70cc76dda251f7b04cbae96cdbb32fde70eae3c92206974a",
+            "6c440357dffda95efeeeee37d82b343f4198f22198c98b7e9d277985c43959f5",
+            "79fa4688e897f2e81ecb78bf206d72e49b395cb2ef2ac984ca758d1c72744ea8",
+            "865e5ab005880c48766220707df4f29418a91aeb827ec54d8f4aa4824222729f",
+            "8b744091617a4c046e948facc19d54546873160264c72d2aeb004b9475e36cc9",
+            "90281e39ac25d5a5677a713bab2b424a0c595624d646477205c4e079b9c76ef7",
+            "91eefd5f4a271f59d8604d6fcd1ef04a27d428fea1434935acc47dbda1c2c715",
+            "b4e33dda23edc7ee446c8edbc0bf2075dc6fcaff1e85cdd76882198a747ee7d2",
+            "b9da3bc8cd7e3c097bff96362199b5cf8c43befd9801e7b10ea4aebe2ba51b32",
+            "be5bf96ef518305eb8f982f9aecb2fb5cd221f91593f958c6949a04348d5a6be",
+            "c35c70fcf730603961909c4887823a7876c9250e4e7dd7d80e0e41785dff5d67",
+            "ca1d7a07ce1024a686ba27bd52495507f648c306999d0ca40368607a3f9145fc",
+            "d55ca91acf87c0505d7b9165d00193c95f43b84abefe988e42971335c1266cb5",
+            "d93153c8003b57d92966c71be519341282fcb1f0b23dad07db0e9fac4900ca48",
+            "da82f67d16b70bee1848a9700366c17c86c7717ea9e243dd82cc88d23b79835e",
+            "e494bbf0186952d348d31357324db8b81fa95009ccc45cc30952600dbc091942",
+            "e5714b410246a2583179812f3f4256a04ad55b1ad27a554de84892ffa91c9d2e",
+            "efd97f27326eca900b97ac246db8e06d62d02cd4505d215b243955e4ecedc031",
+            "f2bd9d1d446ba94b77e8e041119078d0ae9a2df58d25faaa081f458a969b2dff",
+            "f34c3acbc20cccb8b236d7d2b2ee8ddc31759f51fe2157a76cc31f5868057b93",
+        }),
+    },
 }
 
 TOKEN_RE = re.compile(r"[\w@.-]+", re.UNICODE)
@@ -83,6 +87,7 @@ SECRET_PATTERNS = {
 
 _TOKEN_CACHE: dict[str, bool] = {}
 _KEY: bytes | None = None
+_ACTIVE_TOKEN_MACS: frozenset[str] = frozenset()
 
 
 def _token_mac(token: str, key: bytes | None = None) -> str:
@@ -126,7 +131,7 @@ def _is_forbidden(token: str) -> bool:
         for end in words:
             if end < start or not pieces[end]:
                 continue
-            if _token_mac("".join(pieces[start:end + 1])) in FORBIDDEN_TOKEN_MACS:
+            if _token_mac("".join(pieces[start:end + 1])) in _ACTIVE_TOKEN_MACS:
                 result = True
                 break
         if result:
@@ -312,10 +317,23 @@ def _report_incomplete(reason: str, *, summary_only: bool) -> int:
 
 
 def _run_checks(args: argparse.Namespace) -> int:
-    global _KEY
+    global _KEY, _ACTIVE_TOKEN_MACS
     _TOKEN_CACHE.clear()
-    _KEY = load_key()
-    if _KEY is None:
+    _KEY = None
+    _ACTIVE_TOKEN_MACS = frozenset()
+    if not DENYLISTS:
+        return _report_incomplete("no denylist sets configured", summary_only=args.summary_only)
+    for name, denylist in DENYLISTS.items():
+        if not denylist["tokens"]:
+            return _report_incomplete(f"denylist set {name} is empty", summary_only=args.summary_only)
+    if args.list_denylist_sets:
+        for name, denylist in sorted(DENYLISTS.items()):
+            print(f"{name}: {len(denylist['tokens'])}")
+        return 0
+
+    key = load_key()
+    coverage = "secrets only"
+    if key is None:
         if not args.allow_missing_key:
             return _report_incomplete(
                 f"denylist key not found; set {KEY_ENV} or {KEY_FILE_ENV}, "
@@ -324,9 +342,22 @@ def _run_checks(args: argparse.Namespace) -> int:
             )
         if not args.summary_only:
             print("Denylist key unavailable: private-identifier checks SKIPPED; secret patterns only")
-    elif not hmac.compare_digest(_token_mac(KEY_CHECK_TEXT), KEY_CHECK_MAC):
-        return _report_incomplete("denylist key does not match this repository's denylist",
-                                  summary_only=args.summary_only)
+    else:
+        key_check = _token_mac(KEY_CHECK_TEXT, key)
+        matches = [
+            name for name, denylist in DENYLISTS.items()
+            if hmac.compare_digest(key_check, denylist["key_check"])
+        ]
+        if not matches:
+            return _report_incomplete("denylist key does not match this repository's denylist",
+                                      summary_only=args.summary_only)
+        if len(matches) != 1:
+            return _report_incomplete("denylist key matches multiple denylist sets",
+                                      summary_only=args.summary_only)
+        name = matches[0]
+        _KEY = key
+        _ACTIVE_TOKEN_MACS = DENYLISTS[name]["tokens"]
+        coverage = f"identifiers and secrets; denylist set {name}"
     history = []
     if args.history:
         if _git("rev-parse", "--is-shallow-repository").strip() == "true":
@@ -349,7 +380,6 @@ def _run_checks(args: argparse.Namespace) -> int:
     scope = "index" if args.staged else "working tree (tracked and nonignored untracked files)"
     if args.history:
         scope += " and full history"
-    coverage = "identifiers and secrets" if _KEY is not None else "secrets only"
     print(f"Repository hygiene check passed ({scope}; {coverage})")
     return 0
 
@@ -371,10 +401,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="run only the secret-pattern checks when the denylist key is unavailable",
     )
-    parser.add_argument(
+    output_options = parser.add_mutually_exclusive_group()
+    output_options.add_argument(
         "--summary-only",
         action="store_true",
         help="report only the scan outcome",
+    )
+    output_options.add_argument(
+        "--list-denylist-sets",
+        action="store_true",
+        help="list the denylist set names and token counts without loading a key",
     )
     args = parser.parse_args(argv)
     try:
