@@ -27,4 +27,9 @@ checker=$(git show "$fetched_sha:tools/check_repository_hygiene.py") || {
     echo "Repository hygiene check failed: cannot load checker from fetched main." >&2
     exit 1
 }
+# A main that predates --history-oid still scans every local ref.
+case "$checker" in
+    *--history-oid*) ;;
+    *) set -- --history ;;
+esac
 printf '%s\n' "$checker" | "${REPOSITORY_HYGIENE_PYTHON:-python3}" -I - "$@"

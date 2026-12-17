@@ -54,21 +54,24 @@ On both development machines, check each clone used to publish this repo.
   outgoing commit with no ref pointing to it is scanned. Keep the production
   clone configuration intact.
 
-## Land the workflow and remove the old secret
+## Remove the old secret, then land the workflow
 
 1. The owner verifies and pins the Action revisions in `hygiene-keyed.yml` and
-   the tag check to full commit SHAs.
-2. Merge the reviewed workflows to `main` with `HYGIENE_TRUSTED_ACTORS` unset.
+   the tag check to full commit SHAs. This can be reviewed in the rollout PR
+   before any setting changes.
+2. Delete the repository-level `REPOSITORY_HYGIENE_KEY` first. Before deleting,
+   confirm that no runs using it are in progress or queued, and afterwards
+   confirm that none remain. Do not put the old key in the environment. Until
+   this deletion, any branch workflow can still request the old key, so do it
+   before merging. Real keyed CI is down from this point through production
+   verification. Keep the local keyed hooks and the key-free CI checks active.
+   Workflow definitions that predate the rollout expect the key and their
+   hygiene job fails until they include the new `main`; merge step 3 promptly.
+3. Merge the reviewed workflows to `main` with `HYGIENE_TRUSTED_ACTORS` unset.
    A PR targeting `main` uses the base definition for `pull_request_target`.
-   The new job retrieves its checker from the event's main SHA. Publish this
-   rollout branch using the already-installed reviewed hooks with the outgoing
-   commit on a named branch. Enable the updated pre-push hook once the
-   published checker accepts `--history-oid`.
-3. Confirm that no runs using the repository secret are in progress or queued.
-   Delete the repository-level `REPOSITORY_HYGIENE_KEY` before setting up dummy
-   CI. Do not put the old key in the environment. Real keyed CI is down from
-   deletion through production verification. Keep the local keyed hooks and
-   the key-free CI checks active during this interval.
+   The new job retrieves its checker from the event's main SHA. The updated
+   pre-push hook passes `--history-oid` only when the checker fetched from
+   `main` supports it, so the rollout branch can be published with it.
 4. Create the `repository-hygiene` environment. Choose selected deployment
    branches and tags and add one exact branch rule for `main`. Leave tag
    rules and required reviewers empty. Set `HYGIENE_TRUSTED_ACTORS` to a JSON
@@ -99,7 +102,7 @@ the trusted main jobs and blocks access by other refs.
 | Non-main environment access | Use a probe targeting the environment on a branch push and a same-repository PR event. Reference only the dummy secret and log whether it is present. Record whether GitHub blocks the job or starts it with an empty secret. A present value fails the isolation trial. |
 | Fork and missing allowlist | Check that a fork PR and an unset allowlist skip the keyed job and fail the result job. Record the merge-box outcome separately. |
 | Malformed allowlist | Try malformed JSON, a JSON string containing the actor name, and an array with a non-string member. Validation fails before the scan step. For valid strings, verify that an exact match passes and a substring does not. |
-| Rerun | Rerun an eligible PR once as an allowlisted actor and once as an unlisted actor. Record the original and rerun actors and the job conclusions. The unlisted rerun fails validation before receiving the key. Rerunning with a changed PR head must fail the SHA comparison. |
+| Rerun | Rerun an eligible PR once as an allowlisted actor and once as an unlisted actor. Record the original and rerun actors and the job conclusions. The unlisted rerun fails validation before the scan step, the only step given the key. Rerunning with a changed PR head must fail the SHA comparison. |
 | Tag push | Use a synthetic tag on a commit already in `main`. The key-free ancestry check runs and the keyed workflow does not run for the tag. Try an environment probe referencing only the dummy secret on the tag push and record whether it is blocked or receives an empty value. A present value fails the isolation trial. |
 | Same check name from a PR workflow | In a synthetic PR, have an ordinary PR job report success under the result job's name while the trusted scan has no successful result. Record the check origins and whether GitHub permits merging. This tests the limits of check enforcement. |
 | Failure, cancellation or no run | Record GitHub's handling of a failed scan, a cancelled run and an absent check. Confirm the result job follows the keyed outcome on a normal `main` push produced by an approved merge. |
@@ -118,17 +121,17 @@ same-repository PR route if that requirement blocks their merges.
    that restores the production workflow and updates those MACs. Keep key
    material and input identifiers out of Git and logs. Place the new CI
    key only in the environment under `REPOSITORY_HYGIENE_KEY` and merge the
-   reviewed MAC update. Remove the synthetic checker, workflow wiring and
-   dummy secret. Update the authorized local key files on both machines
+   reviewed MAC update. Before placing the new key, remove the synthetic
+   checker, workflow wiring and dummy secret, close trial PRs, delete trial
+   branches and tags, and confirm each removal. Update the authorized local key files on both machines
    in coordination with the published checker change. Confirm a real-key
    `main` run and a clean same-repository PR run for the expected SHAs
    before resuming publication. The repository secret stays absent.
 
 | Stage | Keyed CI | Location of the real CI key | Local coverage |
 | --- | --- | --- | --- |
-| Before the workflow merge | Old runs can use the repository key. | Old repository secret. | Existing local checker and key. |
-| Workflow merged, before deletion | New job skips with its allowlist unset. Older workflow definitions may still request the old secret. | Old repository secret. | Published checker and existing local key. |
-| Step 3 through step 6 | Real keyed CI is unavailable. Only synthetic scans run during dummy trials. | Absent from GitHub after deletion. At activation the new key is installed in the environment only. | Local keyed checks continue with the existing key and matching checker. Pause publication when switching both clones to the new key and checker. |
+| Before step 2 | Old runs can use the repository key from any branch. | Old repository secret. | Existing local checker and key. |
+| Step 2 through step 6 | Real keyed CI is unavailable. Only synthetic scans run during dummy trials. | Absent from GitHub after deletion. At activation the new key is installed in the environment only. | Local keyed checks continue with the existing key and matching checker. Pause publication when switching both clones to the new key and checker. |
 | Production verified | Eligible `main` and PR runs use the new environment key. | Environment only. | Both clones use the new key and published checker. |
 
 The tag ancestry job runs after publication. It checks reachability from
