@@ -684,30 +684,24 @@ def test_tests_workflow_always_scans_without_key():
 
 def test_keyed_workflow_only_loads_trusted_code():
     source, workflow = _workflow("hygiene-keyed.yml")
-    assert workflow.get("on", workflow.get(True)) == {
-        "push": {"branches": ["main"]}, "pull_request_target": {"branches": ["main"]},
-    }
+    # An exact match also excludes pull_request_target, pull_request,
+    # workflow_dispatch and workflow_run.
+    assert workflow.get("on", workflow.get(True)) == {"push": {"branches": ["main"]}}
+    for reference in ("vars.", "github.event.pull_request", "PR_HEAD_SHA", "refs/pull/", "git fetch"):
+        assert reference not in source
     assert workflow["permissions"] == {"contents": "read"}
     assert workflow["env"] == {"GIT_NO_REPLACE_OBJECTS": "1"}
     assert set(workflow["jobs"]) == {"repository-hygiene-keyed", "repository-hygiene-result"}
     job = workflow["jobs"]["repository-hygiene-keyed"]
     assert "permissions" not in job
     assert job["environment"] == "repository-hygiene"
-    condition = job["if"]
-    assert "vars.HYGIENE_TRUSTED_ACTORS != ''" in condition
-    assert "github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id" in condition
+    assert job["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
 
-    validate, checkout, setup, fetch, scan = job["steps"]
+    checkout, setup, scan = job["steps"]
     steps = [step for entry in workflow["jobs"].values() for step in entry["steps"]]
     assert [step["uses"].split("@")[0] for step in steps if "uses" in step] == [
         "actions/checkout", "actions/setup-python",
     ]
-    assert validate["env"] == {
-        "TRUSTED_ACTORS": "${{ vars.HYGIENE_TRUSTED_ACTORS }}",
-        "EVENT_ACTOR": "${{ github.actor }}",
-        "TRIGGERING_ACTOR": "${{ github.triggering_actor }}",
-        "PR_AUTHOR": "${{ github.event.pull_request.user.login }}",
-    }
     assert checkout["with"] == {
         "ref": "${{ github.sha }}",
         "fetch-depth": 0,
@@ -715,52 +709,20 @@ def test_keyed_workflow_only_loads_trusted_code():
         "persist-credentials": False,
     }
     assert setup["with"] == {"python-version-file": ".python-version"}
-    assert fetch["if"] == "github.event_name == 'pull_request_target'"
-    assert fetch["env"] == {
-        "PR_NUMBER": "${{ github.event.pull_request.number }}",
-        "PR_HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
-    }
-    assert 'git fetch --no-tags --no-recurse-submodules origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr/head"' in fetch["run"]
-    assert '!= "$PR_HEAD_SHA"' in fetch["run"] and "exit 1" in fetch["run"]
     assert all("${{" not in step.get("run", "") for step in job["steps"])
     assert "git checkout" not in source and "git switch" not in source
     assert source.count("secrets.REPOSITORY_HYGIENE_KEY") == 1
     assert [step for step in steps if "secrets.REPOSITORY_HYGIENE_KEY" in str(step)] == [scan]
-    assert scan["env"]["REPOSITORY_HYGIENE_KEY"] == "${{ secrets.REPOSITORY_HYGIENE_KEY }}"
+    assert scan["env"] == {
+        "REPOSITORY_HYGIENE_KEY": "${{ secrets.REPOSITORY_HYGIENE_KEY }}",
+        "REPOSITORY_HYGIENE_KEY_FILE": "/dev/null",
+    }
     assert scan["run"].endswith("--history --summary-only --expect-set ci\n")
     assert "$GITHUB_OUTPUT" in scan["run"] and "$GITHUB_STEP_SUMMARY" in scan["run"]
     assert job["outputs"] == {
         "trusted_sha": "${{ steps.scan.outputs.trusted_sha }}",
         "scanned_sha": "${{ steps.scan.outputs.scanned_sha }}",
     }
-
-
-@pytest.mark.parametrize(("allowlist", "event", "rerun", "expected"), [
-    ('["agent","author"]', "pull_request_target", "agent", 0),
-    ('["agent","author"]', "pull_request_target", "other", 1),
-    ('["agent","author","reviewer"]', "pull_request_target", "reviewer", 0),
-    ('["other-agent","other-author"]', "pull_request_target", "agent", 1),
-    ('["AGENT","author"]', "pull_request_target", "agent", 1),
-    ('"agent author"', "pull_request_target", "agent", 1),
-    ('{"agent": "author"}', "pull_request_target", "agent", 1),
-    ('["agent","author",1]', "pull_request_target", "agent", 1),
-    ("invalid", "push", "agent", 1),
-    ("[]", "push", "agent", 1),
-    ('["author"]', "push", "agent", 0),
-])
-def test_keyed_actor_validator_uses_exact_membership(allowlist, event, rerun, expected):
-    _, workflow = _workflow("hygiene-keyed.yml")
-    validate = workflow["jobs"]["repository-hygiene-keyed"]["steps"][0]
-    env = {
-        **os.environ, "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
-        "TRUSTED_ACTORS": allowlist, "GITHUB_EVENT_NAME": event, "EVENT_ACTOR": "agent",
-        "TRIGGERING_ACTOR": rerun, "PR_AUTHOR": "author",
-    }
-    env.pop(hygiene.KEY_ENV, None)
-    result = subprocess.run(["bash", "-e", "-c", validate["run"]], env=env, capture_output=True)
-    assert result.returncode == expected
-    assert result.stderr == (b"Repository hygiene check failed.\n" if expected else b"")
-    assert result.stdout == b""
 
 
 @pytest.mark.parametrize(("result", "exit_code"), [
@@ -803,43 +765,33 @@ def test_tag_push_requires_commit_in_main_history(repo):
         assert result.returncode == expected
 
 
-def test_keyed_pr_fetch_scans_head_without_checkout(repo):
+@pytest.mark.parametrize(("key", "finding_in_history", "exit_code"), [
+    (KEY, False, 0), ("", False, 1), (KEY, True, 1),
+])
+def test_keyed_main_push_scans_history_and_reports_push_sha(repo, key, finding_in_history, exit_code):
     _, workflow = _workflow("hygiene-keyed.yml")
-    _, _, _, fetch, scan = workflow["jobs"]["repository-hygiene-keyed"]["steps"]
+    _, _, scan = workflow["jobs"]["repository-hygiene-keyed"]["steps"]
     _write_fixture_checker(repo)
-    main_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    _git(repo, "switch", "-qc", "fixture-pr")
-    (repo / "a.txt").write_text(f"{BEGIN}\n{'A' * 120}\n{END}\n")
-    _git(repo, "commit", "-qam", "synthetic PR change")
-    head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    _git(repo, "update-ref", "refs/pull/1/head", head)
-    _git(repo, "switch", "-q", "main")
-    _git(repo, "branch", "-D", "fixture-pr")
-    _git(repo, "remote", "add", "origin", str(repo))
+    if finding_in_history:
+        (repo / "a.txt").write_text(f"{WORD}\n")
+        _git(repo, "commit", "-qam", "synthetic history finding")
+        (repo / "a.txt").write_text("clean\n")
+        _git(repo, "commit", "-qam", "restore clean file")
 
-    def fetch_head(expected):
-        return subprocess.run(
-            ["bash", "-e", "-c", fetch["run"]], cwd=repo, capture_output=True,
-            env={**os.environ, "GIT_ALLOW_PROTOCOL": "file", "PR_NUMBER": "1", "PR_HEAD_SHA": expected},
-        )
-
-    old_run = fetch_head(main_sha)
-    assert old_run.returncode == 1
-    assert old_run.stdout == b"Repository hygiene check failed.\n"
-    assert old_run.stderr == b""
-    assert fetch_head(head).returncode == 0
-    _git(repo, "update-ref", "-d", "refs/pull/1/head")
-    assert (repo / "a.txt").read_text() == "clean\n"
+    push_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     output = repo / ".git/scan-output"
     summary = repo / ".git/scan-summary"
     run = subprocess.run(
         ["bash", "-e", "-c", scan["run"]], cwd=repo, capture_output=True,
         env={**os.environ, "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
-             "GITHUB_SHA": main_sha, "PR_HEAD_SHA": head,
+             "GITHUB_SHA": push_sha, "REPOSITORY_HYGIENE_KEY": key,
+             "REPOSITORY_HYGIENE_KEY_FILE": scan["env"]["REPOSITORY_HYGIENE_KEY_FILE"],
              "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)},
     )
-    assert run.returncode == 1
-    assert run.stdout == b"Repository hygiene check failed.\n"
+    assert run.returncode == exit_code
+    assert run.stdout == (
+        b"Repository hygiene check failed.\n" if exit_code else b"Repository hygiene check passed.\n"
+    )
     assert run.stderr == b""
-    assert output.read_text() == f"trusted_sha={main_sha}\nscanned_sha={head}\n"
-    assert summary.read_text() == f"Trusted main SHA `{main_sha}`\n\nScanned SHA `{head}`\n"
+    assert output.read_text() == f"trusted_sha={push_sha}\nscanned_sha={push_sha}\n"
+    assert summary.read_text() == f"Trusted main SHA `{push_sha}`\n\nScanned SHA `{push_sha}`\n"

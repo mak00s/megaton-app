@@ -4,7 +4,8 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
-- Isolate the keyed CI scan, add a result job that succeeds only when the keyed scan does, and check tag ancestry without a key.
+- Run keyed CI only after pushes to `main`. Its result job succeeds only when
+  the keyed scan succeeds. Tag ancestry checks run without a key.
   Pre-push fetches the published main checker before scanning.
 - Support separate hygiene keys with expected set names, versioned denylists and a key-free set listing.
   Generate public MAC data from a reviewed export and apply or verify candidate blocks without executing them.
