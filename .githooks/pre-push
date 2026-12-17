@@ -1,4 +1,35 @@
 #!/bin/sh
 set -eu
 cd "$(git rev-parse --show-toplevel)"
-exec "${REPOSITORY_HYGIENE_PYTHON:-python3}" tools/check_repository_hygiene.py --history
+export GIT_NO_REPLACE_OBJECTS=1
+# Git supplies one record per update. Deletions have an all-zero local OID.
+set -- --history
+while read -r local_ref local_oid remote_ref remote_oid; do
+    case "$local_oid" in
+        ''|*[!0-9a-f]*) echo "Repository hygiene check failed: invalid local OID." >&2; exit 1 ;;
+        *[!0]*) set -- "$@" --history-oid "$local_oid" ;;
+    esac
+done
+# Verify FETCH_HEAD against a ref written only by this fetch.
+fetched_ref="refs/hygiene/pre-push/$$"
+trap 'git update-ref -d "$fetched_ref"' EXIT
+if ! git fetch --no-tags --no-recurse-submodules --refmap= origin "refs/heads/main:$fetched_ref"; then
+    echo "Repository hygiene check failed: cannot fetch main from origin." >&2
+    exit 1
+fi
+fetched_sha=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+if [ "$(git rev-parse --verify "$fetched_ref^{commit}")" != "$fetched_sha" ]; then
+    echo "Repository hygiene check failed: FETCH_HEAD changed during verification." >&2
+    exit 1
+fi
+printf 'Using checker from fetched main %s\n' "$fetched_sha"
+checker=$(git show "$fetched_sha:tools/check_repository_hygiene.py") || {
+    echo "Repository hygiene check failed: cannot load checker from fetched main." >&2
+    exit 1
+}
+# A main that predates --history-oid still scans every local ref.
+case "$checker" in
+    *--history-oid*) ;;
+    *) set -- --history ;;
+esac
+printf '%s\n' "$checker" | "${REPOSITORY_HYGIENE_PYTHON:-python3}" -I - "$@"
