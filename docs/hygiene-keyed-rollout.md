@@ -128,6 +128,26 @@ same-repository PR route if that requirement blocks their merges.
    `main` run and a clean same-repository PR run for the expected SHAs
    before resuming publication. The repository secret stays absent.
 
+Key and denylist versions during step 6:
+
+- Confirm again that the `main` protection is effective before placing the
+  real key. This is a condition for step 6, not only a prerequisite.
+- The checker carries a key-check MAC of a fixed, non-sensitive test value.
+  A key that does not match the checker's MACs makes the scan fail, so a
+  mismatched key and denylist must never report success. Verify this once
+  with the new key and the old checker (expected failure), and once with the
+  new key and the new checker (expected success), on each machine and in CI.
+- From placing the new key until the MAC update is merged and both machines
+  are updated, treat the keyed scan as "not established". Resume only after
+  CI and both machines are confirmed to use the same key and the same
+  published checker (record the `main` SHA each one used).
+- Record, when the old secret is deleted: the period keyed CI was down, how
+  merges were decided during it, and that history already published cannot
+  be withdrawn.
+
+Local test results cover the checker and the workflow wiring only. CI
+isolation and required-check behavior are established by the trials above.
+
 | Stage | Keyed CI | Location of the real CI key | Local coverage |
 | --- | --- | --- | --- |
 | Before step 2 | Old runs can use the repository key from any branch. | Old repository secret. | Existing local checker and key. |
