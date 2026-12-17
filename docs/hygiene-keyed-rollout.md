@@ -6,7 +6,7 @@ Steps 1–4 are complete. The workflow with pinned Actions is on `main`,
 the old repository secret has been deleted, and the environment is
 restricted to `main`. The environment has no secret and the allowlist is
 unset. Keyed CI is suspended. The current keyed workflow failure on `main`
-is expected. Resume at step 5 with dummy values.
+is expected. Resume at step 5 by merging PR A.
 
 ## Purpose and limits
 
@@ -36,6 +36,15 @@ including the `legacy` set, remain in Git history after retirement.
 - Say that the CI key is isolated only after both the `main` protection and
   the environment restriction have been verified on GitHub with the dummy
   trials below. Until then the keyed scan is "not established".
+- Treat CI key isolation and key cutover as complete only after all three
+  conditions are met:
+  1. Run the applicable GitHub trials in step 6 and save the evidence.
+  2. Remove the retiring set and verify that the old key is rejected.
+  3. Verify each machine with its expected set and record the set name
+     and the reviewed `main` SHA it used.
+- Record the rollout as a migration until the retiring set is removed.
+  During migration, only local checks on machines still awaiting their
+  switch may accept the retiring set.
 - Isolation does not make CI a pre-publication control, and it does not make
   merging safe by itself. While no trusted check can be enforced, keep the
   existing independent review and decide each merge individually.
@@ -67,24 +76,47 @@ On both development machines, check each clone used to publish this repo.
   outgoing commit with no ref pointing to it is scanned. Keep the production
   clone configuration intact.
 
-## Step 5. Run the dummy trials
+## Step 5. Merge PR A
 
-Land a reviewed temporary change on `main` that wires the workflow to a
-separate environment-only secret such as `REPOSITORY_HYGIENE_SMOKE_KEY`
-and a trusted test copy of the proposed checker. Use the generator with
-synthetic identifiers and a dummy key of at least 32 bytes, and give the
-fixture set the name `ci`. Run the trial scan with `--expect-set ci`.
-The scanner runs at the event's trusted main SHA, so the fixture belongs
-on `main`. Preserve the production checker path for local hooks. Install
-the harmless dummy value matching the synthetic MACs. Set
-`HYGIENE_TRUSTED_ACTORS` as a **repository Actions variable** containing a
-JSON array of the exact GitHub logins for the trial. The job condition
-reads this variable before entering the environment. The settings change
-does not trigger a run. Use an approved `main` update and a fresh event
-on the trial PR. Compare the trusted and scanned SHAs with the events.
-Keep these trials synthetic.
+Review and merge the checker, generator, hooks, CI's `--expect-set ci`
+and this runbook. The registry must contain only `legacy` at this point.
+Leave the existing `legacy` data as-is and keep real keys and MACs of the
+new private list out of PR A.
+Keep the key-free checks active. Keyed CI stays suspended until a matching
+`ci` set and key are present. Treat an unconfigured, skipped or unrun
+keyed check as unverified.
 
-## Verify on GitHub
+After the merge, pause pushes from each development clone until it has
+incorporated `main` to update the hooks, refreshed `origin/main`, and
+passed a local check. Record the checker SHA, selected set and list
+version. With the pre-rollout hooks, pre-push fetches the new checker
+and stops on `legacy` because it cannot opt in to the retiring set.
+A stale pre-commit can still pass against an older `origin/main`.
+
+## Step 6. Rehearse with a dummy CI key
+
+1. Follow the generation workflow in step 7.1 using a reviewed export of
+   `main` after PR A. Use a harmless random dummy key of at least 32 bytes
+   after trimming and two or three invented identifiers. Use a trial
+   list version and generate JSON for the `ci` set only.
+2. Open a data-only trial PR. Follow step 7.2 to apply the JSON with
+   `--keep-set legacy`, verify the exported candidate with
+   `--verify --candidate`, and confirm that the diff is confined to the
+   marked block. Merge the trial PR and verify the merged candidate.
+3. Install the dummy key as the environment secret `REPOSITORY_HYGIENE_KEY`.
+   Set `HYGIENE_TRUSTED_ACTORS` as a repository Actions variable containing
+   a JSON array of exact GitHub logins for the trial. The settings change
+   does not trigger a run. Use an approved `main` update and a fresh event
+   on a clean same-repository PR. Confirm that the clean control passes
+   before proceeding through the other trials one at a time.
+4. After the trials pass, delete the dummy environment secret, close the
+   trial PRs, delete their branches and tags, and confirm the cleanup. Remove any
+   temporary trial allowlist entries. Leave the synthetic `ci` data in
+   `main` until PR B replaces that same set with production data. If any
+   trial fails, stop before creating or installing real keys or
+   proceeding with PR B. Keep the old repository secret absent.
+
+### Trial evidence
 
 Record the run URL and job conclusions, the trusted main SHA, the current
 PR head or push SHA, the scanned SHA if available, and the merge-box status.
@@ -97,7 +129,8 @@ the trusted main jobs and blocks access by other refs.
 | Clean same-repository PR | The PR author, original actor and triggering actor are exact allowlist members. Both jobs succeed and the reported scanned SHA matches the current head. |
 | New head after a passing run | Update the clean PR. The new head needs a new scan. A run whose fetched head differs from its event SHA fails. Record whether the merge box associates the result with the current head. |
 | Synthetic secret pattern | Add a harmless string matching a secret pattern. The owner can add a reviewed test file in GitHub's editor because the local hook blocks its push. Keep secret-scanning protections enabled. Both jobs fail, and the scan reports the same one-line failure used for scan errors. |
-| Synthetic HMAC identifier | First verify that a clean control PR passes with the same dummy key and trusted checker SHA. Clean up that trial's refs. Then add only the synthetic HMAC identifier to the equivalent clean content in a fresh PR. The keyed scan and result job fail. Record both runs and confirm they used the same trusted SHA. |
+| Synthetic HMAC identifier | First verify that a clean control PR passes with the same dummy key and trusted checker SHA. Clean up that trial's refs. Then add only a synthetic identifier from the trial list to the equivalent clean content in a fresh PR. The synthetic `ci` set is already on `main`. The keyed scan and result job fail. Record both runs and confirm they used the same trusted SHA. |
+| Key for a different location | Local synthetic tests cover rejection when a key for a set such as `dev-a` is used with `--expect-set ci`. A GitHub trial is optional. If run, add the alternate synthetic set at the same trial list version through the same data-only process. Confirm its dummy key fails in the environment, then restore the trial `ci` key. |
 | Non-main environment access | Use a probe targeting the environment on a branch push and a same-repository PR event. Reference only the dummy secret and log whether it is present. Record whether GitHub blocks the job or starts it with an empty secret. A present value fails the isolation trial. |
 | Fork and missing allowlist | Check that a fork PR and an unset allowlist skip the keyed job and fail the result job. Record the merge-box outcome separately. |
 | Malformed allowlist | Try malformed JSON, a JSON string containing the actor name, and an array with a non-string member. Validation fails before the scan step. For valid strings, verify that an exact match passes and a substring does not. |
@@ -109,81 +142,138 @@ the trusted main jobs and blocks access by other refs.
 Run the clean and new-head trials before introducing synthetic findings.
 After each trial, close its PRs and remove its branch and tag refs before
 starting the next trial. Confirm those refs are absent from the next scan's
-fetched history. Keep the reviewed checker SHA and dummy key fixed between
-the clean HMAC control and the identifier-only trial. The scanner covers
-all fetched history. Decide whether to require the result
-job only after production is verified in step 6. If the owner elects to
+fetched history. Restore the known-good allowlist and dummy `ci` key after
+any trial that changes them. Keep the reviewed checker SHA and dummy key
+fixed between the clean HMAC control and the identifier-only trial.
+The scanner covers all fetched history. Decide whether to require the result
+job only after production is verified in step 7. If the owner elects to
 require it, verify it against the current PR head while keeping existing
 required checks. Forks and unlisted participants need a reviewed
 same-repository PR route if that requirement blocks their merges.
 
-## Step 6. Activate separate keys after the dummy trials pass
+## Step 7. Generate and activate the production keys
 
-- **6.1 — PR A.** Remove the dummy secret, synthetic checker, trial wiring
-  and refs, then recheck branch protection and the environment restriction.
-  Review and merge the checker and generator, updated hooks, CI's
-  `--expect-set ci`, and this runbook while `DENYLISTS` contains only
-  `legacy`. CI remains suspended pending its new set and key.
-  Immediately after the merge, pause pushes from each development clone
-  until it has incorporated `main` to update the hooks, refreshed
-  `origin/main`, and passed a local check with the expected checker SHA,
-  set and list version. With the pre-rollout hooks, pre-push fetches the
-  new checker and stops on `legacy` because it cannot opt in to the
-  retiring set. A stale pre-commit can still pass against an older
-  `origin/main`.
-- **6.2 — Generate and verify from reviewed main.** Export the freshly reviewed
-  `main` SHA into an owner-only environment inaccessible to development
-  accounts, including accounts running Agents and development hooks.
-  Keep the private identifier list and all three keys there for generation
-  and verification. Run no development clone hooks in that environment.
-  Use an export without active Git hooks and run the generator with
-  `python3 -I`. It loads its sibling checker from that export for MAC
-  and identifier logic. Keep the generator, its checker, and their
-  dependencies from the same reviewed SHA. Never use an unmerged
-  worktree's generator or import its checker for private inputs.
-  Prepare the three keys for `ci`, `dev-a` and `dev-b` inside the owner-only
-  environment. Use those keys there for generation and verification.
-  Record the reviewed SHA and return only the public JSON and a
-  non-sensitive summary to development. Keep the existing development
-  keys in service through PR B so its push checks can use `legacy`.
-  Install the new keys in steps 6.4 and 6.5.
-- **6.3 — PR B.** Apply the JSON to the marked block, explicitly retaining
-  `legacy`. Before applying, confirm the target is the checker file in the
-  intended development clone. Check that the PR B diff is confined to the marked block.
-  Before merging, export the checker at the candidate SHA with
-  `git show "${candidate_sha}:tools/check_repository_hygiene.py" > candidate-checker.py`.
-  Transfer that file to the owner-only environment as **data** and verify
-  it with PR A's reviewed tools using `--candidate` and
-  `--keep-set legacy`. Require a pass for every set. A verification pass
-  covers the marked block. Check the rest of the diff separately. Repeat
-  the export and verification for the merged `main` SHA.
-- **6.4 — Activate CI.** Install the CI key only in the environment as
-  `REPOSITORY_HYGIENE_KEY`. Set the reviewed `HYGIENE_TRUSTED_ACTORS`
-  repository Actions variable. These settings do not start a run.
-  Use an approved `main` update and a fresh event on an eligible PR
-  to verify CI. Record and compare both trusted and scanned SHAs with
-  the events. CI requires `ci` and rejects the `legacy` key.
-- **6.5 — Switch one development machine at a time.** Install only that machine's key
-  file and write its assigned set on one line in
-  `~/.config/megaton-app/repository-hygiene.set`. This selector location
-  stays fixed when the key path is overridden. Run publication checks
-  and record the expected set, list version and checker SHA. In each
-  direction, use the peer machine's actual installed key **on that peer**
-  with `--expect-set` set to the first machine's actual selector value.
-  Confirm rejection without moving or displaying either key.
-- **6.6 — Retire legacy.** After all three locations work with their own
-  sets, review and merge a data-only PR removing `legacy`. Apply the
-  JSON with `--drop-set legacy` and verify the resulting candidate
-  before and after merging, this time with no retirement exemption.
-  Confirm rejection of the retired key once and retire its old files
-  and backups under owner control.
+### 7.1 Generate and verify from reviewed main
 
-Between PR A and retirement, routine local checks allow `legacy` only
-where the fixed selector file is absent. A selector makes the hook
-require the named active set. The checker accepts a retiring key only with
-`--allow-retiring-set` and without an expected set. Record the keyed CI outage from deletion of the old
-repository secret through successful production verification, including how
-merges were decided during the outage.
+By default, generate and verify in an owner-only environment inaccessible
+to development accounts, such as a dedicated OS user. Keep the private
+identifier source and generation keys in that environment.
+
+Before placing any real inputs there, use dummy values to verify the
+boundary from the ordinary development account that runs automation.
+Record the account roles and the outcome of each check:
+
+1. The development account cannot read the dummy list, generation key
+   files or temporary files.
+2. It cannot act with the owner environment's privileges through
+   `sudo`, shared groups, writable executables or configuration, SSH keys,
+   or equivalent access routes available in the deployment.
+3. It cannot modify the exported scripts from the reviewed `main` SHA.
+
+Treat the environment as isolated only after these checks pass. Keep real
+inputs out if any check fails. Export the reviewed `main` SHA without
+hooks and run the generator with
+`python3 -I` inside the verified environment. The checker alongside it
+supplies the MAC and identifier logic. Record the trusted SHA, set names,
+counts and list version. Return only the public JSON and a non-sensitive
+summary to development. The owner provisions the CI key in the GitHub
+environment and each machine's key on its assigned machine.
+
+#### Explicit owner exception
+
+A directory under the same account as development is an exception that
+requires an explicit owner decision. Record the decision and its reason
+before proceeding. Code running as that account can obtain **all three new
+keys at once** during generation. Deleting temporary copies cannot recover
+keys already obtained. Access to all three new keys is an additional
+exposure beyond the existing access to one old key.
+
+If the owner approves this exception, use all of the following controls.
+
+- Create a fresh owner-protected directory outside every clone. Set its
+  mode to `700` and use `umask 077`. In it, use `git archive` to extract
+  the reviewed `main` SHA into a separate export. Keep the private
+  inputs and output outside the export but within owner-controlled
+  storage. Use `python3 -I` from the export and run no development hooks.
+- Keep the temporary key files in that location only for the rollout's
+  generation and verification. After installing the CI key in the
+  environment, remove its local file. Write each other machine's key
+  directly to that machine, then remove its temporary copy. The
+  generation host retains only its own assigned key, if any, at the
+  normal key location outside the temporary directory.
+- Return the identifier input to the owner's storage and remove the
+  temporary directory after provisioning and verification. Keep the
+  public JSON and non-sensitive summary where the review needs them.
+
+From a trusted clone, export the reviewed SHA with the shell's pipeline
+failure checking enabled. The example assumes `reviewed_export` is a new
+path under the protected working directory.
+
+```bash
+(
+    set -eo pipefail
+    umask 077
+    mkdir -m 700 "$reviewed_export"
+    git archive "$reviewed_sha" tools/generate_hygiene_denylists.py tools/check_repository_hygiene.py |
+        tar -x -C "$reviewed_export"
+)
+```
+
+Prepare separate keys for `ci`, `dev-a` and `dev-b`. Keep the existing
+development keys in service through PR B so its push checks can use
+`legacy`. Install the new keys only in steps 7.3 and 7.4.
+
+### 7.2 Apply and verify PR B
+
+Before applying, confirm that the target is the intended development
+clone's checker. Apply the public JSON to the marked block, explicitly
+retaining `legacy`. The incoming production `ci` replaces the synthetic
+`ci` of the same name. Remove any additional trial set explicitly with
+`--drop-set`. Check that PR B's diff is confined to the marked block.
+
+Before merging, export the checker at the candidate SHA with
+`git show "${candidate_sha}:tools/check_repository_hygiene.py" > candidate-checker.py`.
+Bring that candidate into the trusted generation environment as data.
+Use the reviewed generator with `--verify --candidate` and
+`--keep-set legacy`. Require a pass for every registered set. Verification
+rejects remaining synthetic MACs in `ci` and extra trial sets. Its pass
+covers the marked block, so review the rest of the diff separately.
+Repeat the export and verification for the merged `main` SHA.
+
+### 7.3 Activate CI
+
+Install the CI key only in the environment as `REPOSITORY_HYGIENE_KEY`.
+Set the reviewed `HYGIENE_TRUSTED_ACTORS` repository Actions variable.
+These settings do not start a run. Use an approved `main` update and a
+fresh event on an eligible PR to verify CI. Record the trusted and scanned
+SHAs and compare them with the events. CI requires `ci` and rejects the
+`legacy` key.
+
+### 7.4 Switch one development machine at a time
+
+Install only that machine's key file and write its assigned set on one
+line in `~/.config/megaton-app/repository-hygiene.set`. This selector
+location stays fixed when the key path is overridden. Run publication
+checks and record the set, list version and checker SHA. In each
+direction, use the peer machine's installed key **on that peer** with
+`--expect-set` set to the first machine's selector value. Confirm
+rejection while keeping both keys on their assigned machines.
+
+### 7.5 Retire legacy
+
+After all three locations work with their own sets, review and merge a
+data-only PR removing `legacy`. Apply the JSON with `--drop-set legacy`
+and verify the candidate before and after merging without a retirement
+exemption. Confirm rejection of the retired key once, then retire its
+files and backups under owner control.
+
+Between PR A and retirement, only local checks on machines awaiting
+their switch may use `legacy`. Leave the selector absent on those
+machines until they switch. Once the selector is in place, the hook
+requires the named active set. The checker accepts a retiring key only
+with `--allow-retiring-set` and without an expected set. Record the keyed CI
+outage from deletion of the old repository secret through successful
+production verification, including how merges were decided during it.
 
 ### Generation, application and verification
 
@@ -201,8 +291,8 @@ python3 -I tools/generate_hygiene_denylists.py \
     --output /private/output/hygiene-sets.json
 ```
 
-For PR B, use only the public JSON and the candidate path. This command
-does not load the checker or read any private input:
+For the trial data PR and PR B, use only the public JSON and the candidate
+path. This command treats the checker as data and requires no private inputs:
 
 ```sh
 python3 -I /reviewed/export/tools/generate_hygiene_denylists.py \
@@ -210,22 +300,26 @@ python3 -I /reviewed/export/tools/generate_hygiene_denylists.py \
     --keep-set legacy
 ```
 
-Specify `--keep-set` or `--drop-set` for every installed set missing from
-the JSON. To verify, return to the reviewed export, use the same private input
+An incoming set replaces the installed set with the same name. Specify
+`--keep-set` or `--drop-set` for every installed set missing from the JSON.
+For verification, return to the reviewed export, use the same private input
 arguments as for generation, and replace `--output <path>` with
-`--verify --candidate <path>`. During PR B add `--keep-set legacy` to exempt
-the retiring set. Verification parses just the candidate's marked
+`--verify --candidate <path>`. In the trial data PR and PR B, add
+`--keep-set legacy` to check the retiring set against the trusted checker
+without supplying its key. Verification parses just the candidate's marked
 assignment as literal data and does not execute the candidate Python.
 It checks every registered set, including retirement flags, list versions
 and exact MAC membership. For explicitly named retiring sets without
 a supplied key, it requires an exact match with the trusted checker.
 
-| Stage | Keyed CI | Local coverage |
-| --- | --- | --- |
-| Step 5 and PR A | Only synthetic trial runs. | Existing local keys continue working. New hooks permit `legacy` while the selector is absent. |
-| Generation and PR B | Real keyed CI remains suspended. | The published checker gains the new sets. Clones without a selector still accept `legacy`. |
-| CI activation and development switch | Eligible events require the `ci` set. | Each clone moves from `legacy` to the set in its own selector. |
-| Legacy retirement | Eligible events require the `ci` set. | Both clones use their own sets. The old key is rejected. |
+| Stage | Keyed CI | Real keys | Local coverage |
+| --- | --- | --- | --- |
+| 5. PR A | Suspended. | The existing retiring key is used only for local checks. | Resume pushes after updating and verifying each clone. |
+| 6. Dummy trials | Uses the synthetic `ci` set and dummy environment key during trials. Returns to suspended after cleanup. | No production CI or development keys are created for the trials. | Updated clones can still use `legacy` while the selector is absent. |
+| 7.1–7.2. Generate and merge PR B | Suspended until the production key is installed. | New keys are held in the owner-controlled generation location. | Local checks continue with `legacy`. |
+| 7.3. Activate CI | Eligible events require the production `ci` set. | CI key in the environment. Development keys await provisioning. | Local checks continue with `legacy` until the switch. |
+| 7.4. Switch development keys | Eligible events require the production `ci` set. | Each development key is installed on its assigned machine. Remove temporary copies and clean up the generation directory. | Each clone uses its own set after switching. |
+| 7.5. Retire legacy | Eligible events require the production `ci` set. | Assigned keys only after retirement. | Both clones use their own sets. Close the migration record after verifying rejection of the old key and the completion conditions above. |
 
 ## Rotate one location or update the identifier list
 
@@ -242,10 +336,23 @@ in history.
 The tag ancestry job runs after publication. It checks reachability from
 `main` without a key. It does not establish the scan result of a commit.
 
+## Publish PR bodies and comments
+
+Save the exact draft body or comment to a file and scan it with the
+reviewed checker using `hygiene_check --expect-set dev-a --text-file /path/to/draft.txt`,
+with the assigned set and actual path.
+For an authorized publication, pass that same file to the publishing
+command, for example with `--body-file /path/to/draft.txt`. After publication,
+retrieve the raw body or comment text and compare it with the checked file.
+Stop if they differ. Repeat the file check, publication and readback
+for every body edit and every new comment.
+
 ## Stop if verification fails
 
 If environment isolation, keyed detection or production verification fails,
-treat keyed CI as unestablished and pause the rollout. The owner decides how
-to recover. Keep the old repository secret absent. A same-name check that
-allows merging is evidence about merge enforcement for the owner to record
-and consider separately.
+treat keyed CI as unestablished and pause the rollout. After a dummy-trial
+failure, stop before creating or installing real keys or proceeding with PR B.
+Clean up the dummy secret and trial refs. The owner decides how to recover.
+Keep the old repository secret absent. A same-name check that allows
+merging is evidence about merge enforcement for the owner to record and
+consider separately.
