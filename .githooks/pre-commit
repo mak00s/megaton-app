@@ -2,22 +2,18 @@
 set -eu
 cd "$(git rev-parse --show-toplevel)"
 export GIT_NO_REPLACE_OBJECTS=1
-checker=$(git show refs/remotes/origin/main:tools/check_repository_hygiene.py) || {
+if ! checker_sha=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}' 2>/dev/null) ||
+   ! checker=$(git show "$checker_sha:tools/check_repository_hygiene.py"); then
     echo "Repository hygiene check failed: cannot load checker from origin/main." >&2
     exit 1
-}
+fi
+printf 'Using checker from origin/main %s\n' "$checker_sha"
 set -- --staged
-# Match the options supported by the fetched checker.
+# Read only the fixed selector and validate the key path before running the checker.
+expected_set=$(env -u REPOSITORY_HYGIENE_KEY "${REPOSITORY_HYGIENE_PYTHON:-python3}" -I .githooks/hygiene-settings.py)
 case "$checker" in
     *--expect-set*--allow-retiring-set*)
-        key_file=${REPOSITORY_HYGIENE_KEY_FILE:-"$HOME/.config/megaton-app/repository-hygiene.key"}
-        case "$key_file" in
-            "~/"*) key_file="$HOME/${key_file#\~/}" ;;
-        esac
-        set_file="$(dirname -- "$key_file")/repository-hygiene.set"
-        if [ -e "$set_file" ] || [ -L "$set_file" ]; then
-            [ -f "$set_file" ] || exit 1
-            expected_set=$(cat -- "$set_file") || exit 1
+        if [ -n "$expected_set" ]; then
             set -- "$@" --expect-set "$expected_set"
         else
             set -- "$@" --allow-retiring-set

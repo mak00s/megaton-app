@@ -32,17 +32,11 @@ case "$checker" in
     *--history-oid*) ;;
     *) set -- --history ;;
 esac
-# Match the options supported by the fetched checker.
+# Read only the fixed selector and validate the key path before running the checker.
+expected_set=$(env -u REPOSITORY_HYGIENE_KEY "${REPOSITORY_HYGIENE_PYTHON:-python3}" -I .githooks/hygiene-settings.py)
 case "$checker" in
     *--expect-set*--allow-retiring-set*)
-        key_file=${REPOSITORY_HYGIENE_KEY_FILE:-"$HOME/.config/megaton-app/repository-hygiene.key"}
-        case "$key_file" in
-            "~/"*) key_file="$HOME/${key_file#\~/}" ;;
-        esac
-        set_file="$(dirname -- "$key_file")/repository-hygiene.set"
-        if [ -e "$set_file" ] || [ -L "$set_file" ]; then
-            [ -f "$set_file" ] || exit 1
-            expected_set=$(cat -- "$set_file") || exit 1
+        if [ -n "$expected_set" ]; then
             set -- "$@" --expect-set "$expected_set"
         else
             set -- "$@" --allow-retiring-set

@@ -7,7 +7,7 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 - Isolate the keyed CI scan, add a result job that succeeds only when the keyed scan does, and check tag ancestry without a key.
   Pre-push fetches the published main checker before scanning.
 - Support separate hygiene keys with expected set names, versioned denylists and a key-free set listing.
-  Generate and verify all sets from one private identifier list.
+  Generate public MAC data from a reviewed export and apply or verify candidate blocks without executing them.
 
 - Extend reviewed Docs replacements to existing table cells and list paragraphs.
   Add guarded deletion of body tables, standalone image paragraphs and blank

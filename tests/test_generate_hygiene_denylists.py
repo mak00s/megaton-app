@@ -1,6 +1,7 @@
 """Use only synthetic inputs outside the checker's disposable worktree."""
 
 import argparse
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -39,6 +40,10 @@ def _arguments(inputs):
     ]
 
 
+def _generate_args(inputs):
+    return [*_arguments(inputs), "--output", str(inputs[0].parent / "sets.json")]
+
+
 def _sets(inputs):
     _, identifiers, key_a, key_b = inputs
     return generate._generate(argparse.Namespace(
@@ -48,7 +53,7 @@ def _sets(inputs):
 
 def test_generate_and_verify_same_source_for_both_keys(inputs, monkeypatch, capsys):
     args = _arguments(inputs)
-    assert generate.main(args) == 0
+    assert generate.main(_generate_args(inputs)) == 0
     output = capsys.readouterr()
     assert output.err.splitlines() == [
         f"ci: 2; list version {VERSION}", f"dev-a: 2; list version {VERSION}",
@@ -57,52 +62,150 @@ def test_generate_and_verify_same_source_for_both_keys(inputs, monkeypatch, caps
         assert private not in output.out + output.err
 
     sets = _sets(inputs)
+    public_data = (inputs[0].parent / "sets.json").read_text()
+    assert json.loads(public_data) == sets
+    assert output.out == ""
+    assert all(private not in public_data for private in (KEY_A, KEY_B, IDENTIFIER))
     monkeypatch.setattr(hygiene, "DENYLISTS", sets)
     monkeypatch.setattr(hygiene, "check_tracked_files",
                         lambda **_: hygiene._check_text("fixture.txt", IDENTIFIER.upper()))
     for name, key in (("ci", KEY_A), ("dev-a", KEY_B)):
-        assert repr(sets[name]["key_check"]) in output.out
         assert len(sets[name]["tokens"]) == 2
         monkeypatch.setenv(hygiene.KEY_ENV, key)
         assert hygiene.main(["--expect-set", name]) == 1
         assert "forbidden private identifier" in capsys.readouterr().out
 
-    assert generate.main([*args, "--verify"]) == 0
+    candidate = inputs[0] / "candidate.py"
+    _write_candidate(candidate, sets)
+    assert generate.main([*args, "--verify", "--candidate", str(candidate)]) == 0
     output = capsys.readouterr()
     assert output.out == "ci: PASS\ndev-a: PASS\n"
     assert output.err == ""
 
 
-def test_cli_output_can_be_installed_and_verified(inputs):
+def _write_candidate(path, sets, *, before=b"", after=b""):
+    path.write_bytes(before + generate.BEGIN + b"\nDENYLISTS = " + repr(sets).encode()
+                     + b"\n" + generate.END + b"\n" + after)
+
+
+def test_isolated_cli_generates_applies_and_verifies_data(inputs):
     tools_dir = inputs[0] / "tools"
     tools_dir.mkdir()
     generator = tools_dir / "generate_hygiene_denylists.py"
     generator.write_text(Path(generate.__file__).read_text())
     checker = tools_dir / "check_repository_hygiene.py"
-    source = Path(hygiene.__file__).read_text()
-    checker.write_text(source)
-    command = [sys.executable, str(generator), *_arguments(inputs)]
-    generated = subprocess.run(command, cwd=inputs[0], check=True, capture_output=True, text=True)
-    start = source.index("\nDENYLISTS = ")
-    end = source.index("\nTOKEN_RE = ", start)
-    checker.write_text(source[:start] + "\nDENYLISTS = " + generated.stdout + source[end:])
-    result = subprocess.run([*command, "--verify"], cwd=inputs[0], check=True, capture_output=True, text=True)
-    assert result.stdout == "ci: PASS\ndev-a: PASS\n"
+    checker.write_text(Path(hygiene.__file__).read_text())
+    command = [sys.executable, "-I", str(generator)]
+    cwd = inputs[0]
+    data = cwd.parent / "sets.json"
+    subprocess.run([*command, *_generate_args(inputs)], cwd=cwd, check=True, capture_output=True)
+    candidate = cwd / "candidate.py"
+    source = checker.read_bytes()
+    prefix, legacy, suffix = generate._checker_data(checker)
+    assert source.startswith(prefix) and source.endswith(suffix)
+    side_effect = cwd / "candidate-executed"
+    code = f"\nfrom pathlib import Path\nPath({str(side_effect)!r}).touch()\nraise RuntimeError()\n".encode()
+    candidate.write_bytes(source + code)
+    subprocess.run(
+        [*command, "--apply", str(data), "--checker", str(candidate), "--keep-set", "legacy"],
+        cwd=cwd, check=True, capture_output=True,
+    )
+    applied_prefix, applied, applied_suffix = generate._checker_data(candidate)
+    assert applied_prefix == prefix
+    assert applied_suffix == suffix + code
+    assert applied == {**legacy, **json.loads(data.read_text())}
+    result = subprocess.run(
+        [*command, *_arguments(inputs), "--verify", "--candidate", str(candidate), "--keep-set", "legacy"],
+        cwd=cwd, check=True, capture_output=True, text=True,
+    )
+    assert result.stdout == "ci: PASS\ndev-a: PASS\nlegacy: PASS\n"
     assert result.stderr == ""
+    assert not side_effect.exists()
 
 
-@pytest.mark.parametrize("change", ["missing", "extra", "version"])
-def test_verify_reports_inexact_sets(inputs, monkeypatch, capsys, change):
+def test_retiring_exemption_checks_candidate_against_trusted_data(inputs, monkeypatch, capsys):
+    trusted = inputs[0] / "trusted.py"
+    legacy = {**_sets(inputs)["ci"], "list_version": None, "retiring": True}
+    _write_candidate(trusted, {"legacy": legacy})
+    candidate = inputs[0] / "candidate.py"
+    _write_candidate(candidate, {**_sets(inputs), "legacy": {**legacy, "tokens": legacy["tokens"][:1]}})
+    monkeypatch.setattr(generate, "CHECKER", trusted)
+    # Test checker supplies the real MAC helpers while the trusted data above
+    # represents the registry in a reviewed export.
+    original_run_path = generate.runpy.run_path
+    monkeypatch.setattr(generate.runpy, "run_path", lambda _: original_run_path(hygiene.__file__))
+    assert generate.main([
+        *_arguments(inputs), "--verify", "--candidate", str(candidate), "--keep-set", "legacy",
+    ]) == 1
+    assert capsys.readouterr().out == "ci: PASS\ndev-a: PASS\nlegacy: FAIL\n"
+
+
+@pytest.mark.parametrize("change", ["missing", "extra", "version", "retiring", "extra-set"])
+def test_verify_reports_inexact_sets(inputs, capsys, change):
     sets = _sets(inputs)
+    expected = "ci: FAIL\ndev-a: PASS\n"
     if change == "missing":
-        sets["ci"]["tokens"] = frozenset(sorted(sets["ci"]["tokens"])[1:])
+        sets["ci"]["tokens"].pop()
     elif change == "extra":
-        sets["ci"]["tokens"] |= {hygiene._token_mac("zzadditional", KEY_A.encode())}
-    else:
+        sets["ci"]["tokens"].append(hygiene._token_mac("zzadditional", KEY_A.encode()))
+    elif change == "version":
         sets["ci"]["list_version"] = "wrong-version"
-    monkeypatch.setattr(hygiene, "DENYLISTS", sets)
-    assert generate.main([*_arguments(inputs), "--verify"]) == 1
-    assert capsys.readouterr().out == "ci: FAIL\ndev-a: PASS\n"
+    elif change == "retiring":
+        sets["ci"]["retiring"] = True
+    else:
+        sets["unexpected"] = {**sets["ci"]}
+        expected = "ci: PASS\ndev-a: PASS\nunexpected: FAIL\n"
+    candidate = inputs[0] / "candidate.py"
+    _write_candidate(candidate, sets)
+    assert generate.main([*_arguments(inputs), "--verify", "--candidate", str(candidate)]) == 1
+    assert capsys.readouterr().out == expected
+    if change == "extra-set":
+        assert generate.main([
+            *_arguments(inputs), "--verify", "--candidate", str(candidate), "--keep-set", "unexpected",
+        ]) == 1
+        assert "must name existing retiring sets" in capsys.readouterr().err
+
+
+def test_apply_requires_explicit_policy_for_sets_absent_from_json(inputs, monkeypatch, capsys):
+    candidate = inputs[0] / "candidate.py"
+    initial = _sets(inputs)
+    _write_candidate(candidate, initial)
+    original = candidate.read_bytes()
+    data = inputs[0].parent / "sets.json"
+    data.write_text(json.dumps({"ci": initial["ci"]}))
+    monkeypatch.setattr(generate.runpy, "run_path", lambda *_: pytest.fail("apply must not load the checker"))
+    command = ["--apply", str(data), "--checker", str(candidate)]
+    assert generate.main(command) == 1
+    assert candidate.read_bytes() == original
+    assert "Explicitly keep or drop" in capsys.readouterr().err
+    assert generate.main([*command, "--drop-set", "dev-a"]) == 0
+    assert generate._checker_data(candidate)[1] == {"ci": initial["ci"]}
+
+
+def test_invalid_identifier_reports_only_line(inputs, capsys):
+    inputs[1].write_text(f"{IDENTIFIER}\nseparate {IDENTIFIER}\n")
+    assert generate.main(_generate_args(inputs)) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err == "Invalid identifier on line 2.\n"
+
+
+def test_rejects_json_output_in_worktree(inputs, capsys):
+    path = inputs[0] / "sets.json"
+    assert generate.main([*_arguments(inputs), "--output", str(path)]) == 1
+    assert not path.exists()
+    assert "outside the repository worktree" in capsys.readouterr().err
+
+
+def test_rejects_case_insensitive_worktree_alias(inputs, capsys):
+    worktree, _, key_a, key_b = inputs
+    inside = worktree / "private"
+    inside.write_text(IDENTIFIER)
+    alias = worktree.with_name(worktree.name.upper()) / inside.name
+    if not alias.exists():
+        pytest.skip("case-sensitive filesystem")
+    assert generate.main(_generate_args((worktree, alias, key_a, key_b))) == 1
+    assert "outside the repository worktree" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("key_value", "message"), [
@@ -111,7 +214,7 @@ def test_verify_reports_inexact_sets(inputs, monkeypatch, capsys, change):
 ])
 def test_rejects_duplicate_or_short_keys_without_emitting_data(inputs, capsys, key_value, message):
     inputs[3].write_text(key_value)
-    assert generate.main(_arguments(inputs)) == 1
+    assert generate.main(_generate_args(inputs)) == 1
     output = capsys.readouterr()
     assert output.out == ""
     assert output.err == f"{message}\n"
@@ -129,18 +232,18 @@ def test_rejects_inputs_in_worktree(inputs, capsys, kind):
     else:
         key_a.unlink()
         key_a.symlink_to(inside)
-    assert generate.main(_arguments((worktree, identifiers, key_a, key_b))) == 1
+    assert generate.main(_generate_args((worktree, identifiers, key_a, key_b))) == 1
     output = capsys.readouterr()
     assert output.out == ""
-    assert output.err == "Input files must be outside the repository worktree.\n"
+    assert output.err == "Private inputs and JSON output must be outside the repository worktree.\n"
 
 
 def test_parse_and_read_errors_hide_private_paths_and_contents(inputs, capsys):
     worktree, _, key_a, key_b = inputs
     private = worktree.parent / IDENTIFIER
     private.write_bytes(KEY_A.encode() + b"\xff")
-    assert generate.main(_arguments((worktree, private, key_a, key_b))) == 1
-    assert capsys.readouterr().err == "Could not read the private inputs.\n"
+    assert generate.main(_generate_args((worktree, private, key_a, key_b))) == 1
+    assert capsys.readouterr().err == "Could not read or write the requested data.\n"
     with pytest.raises(SystemExit) as exc:
         generate.main([*_arguments(inputs), KEY_B])
     assert exc.value.code == 2

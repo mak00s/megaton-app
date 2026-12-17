@@ -34,6 +34,7 @@ def denylist(monkeypatch, tmp_path):
     ci = _denylist_set(key, WORD, DOMAIN)
     monkeypatch.setenv(hygiene.KEY_ENV, KEY)
     monkeypatch.setenv(hygiene.KEY_FILE_ENV, str(tmp_path / "keys" / "hygiene.key"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv(hygiene.EXPECT_SET_ENV, raising=False)
     monkeypatch.setattr(hygiene, "_KEY", key)
     monkeypatch.setattr(hygiene, "DENYLISTS", {"ci": ci})
@@ -66,12 +67,14 @@ def _git(repo, *args, **env):
 
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
-    _git(tmp_path, "init", "-q", "-b", "main")
-    (tmp_path / "a.txt").write_text("clean\n")
-    _git(tmp_path, "add", ".")
-    _git(tmp_path, "commit", "-q", "-m", "initial")
-    monkeypatch.chdir(tmp_path)
-    return tmp_path
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    _git(checkout, "init", "-q", "-b", "main")
+    (checkout / "a.txt").write_text("clean\n")
+    _git(checkout, "add", ".")
+    _git(checkout, "commit", "-q", "-m", "initial")
+    monkeypatch.chdir(checkout)
+    return checkout
 
 
 def test_clean_history_passes(repo, capsys):
@@ -306,6 +309,7 @@ def test_precommit_hook_blocks_staged_blob_before_commit(repo):
     (repo / "new.md").write_text("sanitized working copy")
     with pytest.raises(subprocess.CalledProcessError) as error:
         _git(repo, "commit", "-qm", "blocked", REPOSITORY_HYGIENE_KEY=KEY,
+             REPOSITORY_HYGIENE_KEY_FILE=os.environ[hygiene.KEY_FILE_ENV],
              REPOSITORY_HYGIENE_PYTHON=sys.executable)
     output = error.value.stdout + error.value.stderr
     assert b"new.md:1: forbidden private identifier" in output
@@ -356,7 +360,7 @@ def test_hook_without_key_fails_closed(repo):
     _install_fixture_hooks(repo)
     env = dict(os.environ)
     env.pop(hygiene.KEY_ENV, None)
-    env[hygiene.KEY_FILE_ENV] = str(repo / "missing-key")
+    env[hygiene.KEY_FILE_ENV] = str(repo.parent / "missing-key")
     result = subprocess.run([str(repo / ".githooks/pre-commit")], cwd=repo, env=env, capture_output=True)
     assert result.returncode == 1
     assert b"key not found" in result.stdout
@@ -373,9 +377,9 @@ def test_hooks_use_selector_or_allow_retiring_when_absent(
     monkeypatch.setitem(hygiene.DENYLISTS, "legacy", _denylist_set(KEY.encode(), WORD, version=None, retiring=True))
     _install_fixture_hooks(repo, old_checker=old_checker)
     _git(repo, "remote", "add", "origin", str(repo))
-    key_dir = Path(os.environ[hygiene.KEY_FILE_ENV]).parent
+    key_dir = Path.home() / ".config" / "megaton-app"
     if selector is not None:
-        key_dir.mkdir()
+        key_dir.mkdir(parents=True)
         (key_dir / "repository-hygiene.set").write_text(f"{selector}\n")
     result = subprocess.run(
         [str(repo / ".githooks" / hook)], cwd=repo, input="", capture_output=True, text=True,
@@ -384,6 +388,33 @@ def test_hooks_use_selector_or_allow_retiring_when_absent(
     assert result.returncode == expected, result.stdout + result.stderr
     if not expected and not old_checker:
         assert "denylist set legacy" in result.stdout
+
+
+@pytest.mark.parametrize("hook", ["pre-commit", "pre-push"])
+@pytest.mark.parametrize("invalid", [
+    "legacy set", "legacy\nci", "legacy\n\n", "--legacy", "selector-link", "relative-key", "linked-key",
+])
+def test_hooks_reject_unsafe_settings(repo, monkeypatch, hook, invalid):
+    _install_fixture_hooks(repo)
+    _git(repo, "remote", "add", "origin", str(repo))
+    selector = Path.home() / ".config" / "megaton-app" / "repository-hygiene.set"
+    selector.parent.mkdir(parents=True)
+    if invalid == "relative-key":
+        monkeypatch.setenv(hygiene.KEY_FILE_ENV, "a.txt")
+    elif invalid == "linked-key":
+        link = repo.parent / "private-link"
+        link.symlink_to(repo / "a.txt")
+        monkeypatch.setenv(hygiene.KEY_FILE_ENV, str(link))
+    elif invalid == "selector-link":
+        selector.symlink_to(repo / "a.txt")
+    else:
+        selector.write_text(f"{invalid}\n")
+    result = subprocess.run(
+        [str(repo / ".githooks" / hook)], cwd=repo, input="", capture_output=True, text=True,
+        env={**os.environ, "REPOSITORY_HYGIENE_PYTHON": sys.executable, "GIT_ALLOW_PROTOCOL": "file"},
+    )
+    assert result.returncode == 1
+    assert "unsafe key path or invalid set selector" in result.stderr
 
 
 def test_precommit_without_origin_main_fails_closed(repo):

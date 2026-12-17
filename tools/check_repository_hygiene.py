@@ -36,12 +36,13 @@ MAX_HISTORY_BLOB_BYTES = 5 * 1024 * 1024
 OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 
 # HMAC-SHA256 values of the fixed key check and the casefolded identifiers.
+# BEGIN HYGIENE DENYLIST DATA
 DENYLISTS = {
     "legacy": {
         "list_version": None,
         "retiring": True,
         "key_check": "710186edca67cc8a71d72d9b22496e2300ec8f89810b945946f252216cbef530",
-        "tokens": frozenset({
+        "tokens": [
             "00d683982472ee75220d269c9b335bf5c001fc3c5e15571fe17aaed95d45e987",
             "1528aa0e824fa768b195dcc734cd164faa3c32456de27c4dcb825a4878096a84",
             "19b13b141b9edc9832efc1e0912dad383367227e7fb33f744dfc9d54bc682ba3",
@@ -71,9 +72,10 @@ DENYLISTS = {
             "efd97f27326eca900b97ac246db8e06d62d02cd4505d215b243955e4ecedc031",
             "f2bd9d1d446ba94b77e8e041119078d0ae9a2df58d25faaa081f458a969b2dff",
             "f34c3acbc20cccb8b236d7d2b2ee8ddc31759f51fe2157a76cc31f5868057b93",
-        }),
+        ],
     },
 }
+# END HYGIENE DENYLIST DATA
 
 TOKEN_RE = re.compile(r"[\w@.-]+", re.UNICODE)
 SEPARATOR_RE = re.compile(r"([._@-])")
@@ -95,6 +97,10 @@ _ACTIVE_TOKEN_MACS: frozenset[str] = frozenset()
 
 def _normalize_identifier(identifier: str) -> str:
     return identifier.casefold()
+
+
+def _identifier_candidates(text: str):
+    return (match[0] for match in TOKEN_RE.finditer(text))
 
 
 def _token_mac(token: str, key: bytes | None = None) -> str:
@@ -152,7 +158,7 @@ def _is_forbidden(token: str) -> bool:
 
 
 def _has_forbidden(text: str) -> bool:
-    return _KEY is not None and any(_is_forbidden(match[0]) for match in TOKEN_RE.finditer(text))
+    return _KEY is not None and any(_is_forbidden(token) for token in _identifier_candidates(text))
 
 
 def _git_env() -> dict[str, str]:
@@ -389,7 +395,7 @@ def _run_checks(args: argparse.Namespace) -> int:
             return _report_incomplete("denylist key does not match this repository's denylist",
                                       summary_only=args.summary_only)
         _KEY = key
-        _ACTIVE_TOKEN_MACS = DENYLISTS[name]["tokens"]
+        _ACTIVE_TOKEN_MACS = frozenset(DENYLISTS[name]["tokens"])
         version = DENYLISTS[name].get("list_version") or "unversioned"
         coverage = f"identifiers and secrets; denylist set {name}; list version {version}"
     history = []

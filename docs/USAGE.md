@@ -1144,13 +1144,17 @@ and pre-push requires a full clone. Never use `--allow-missing-key` or
 Python interpreter. The checker uses only the standard library.
 
 Use the key assigned to this location. Write its expected set name on one
-line in `repository-hygiene.set` beside the key file. When supported by the
+line in `~/.config/megaton-app/repository-hygiene.set`. The hooks read that
+fixed path even when the key path is overridden. Keep the selector a regular
+file and keep the key outside the worktree. When supported by the
 published checker, the hooks pass that name to `--expect-set`. The default
 success output shows the selected set and list version. For a manual keyed
 check, pass `--expect-set` or set `REPOSITORY_HYGIENE_EXPECT_SET`. The argument
 takes precedence. The rollout describes when hooks fall back to allowing a
 retiring set before a selector is installed. To prepare or verify a version,
-use `tools/generate_hygiene_denylists.py` with private inputs outside the worktree.
+use `python3 -I tools/generate_hygiene_denylists.py` from an isolated export
+of the reviewed main SHA. Use public JSON to apply the generated definitions
+and verify the candidate as data from the same trusted export.
 
 The installer preserves custom hook setups; integrate the checks manually if it
 refuses. `core.hooksPath=.githooks` is local config and must be installed in each
