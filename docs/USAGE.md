@@ -1133,8 +1133,9 @@ The installed pre-commit hook checks the actual index, not working copies.
 It uses the local `origin/main` without fetching and provides early feedback.
 Pre-push is the publication gate. It fetches `main` from `origin`, prints the
 fetched SHA and runs the checker from that commit. A failed fetch or a missing
-checker stops the push. It scans full history, including removed file versions,
-authors, messages and annotated tags. A PR changing the checker still runs the
+checker stops the push. It scans history from all refs and the outgoing object
+IDs, including removed file versions, binary blobs, authors, messages and
+annotated tags. A history blob over 5 MiB stops the scan. A PR changing the checker still runs the
 published `main` version before push. Both hooks require the correct local key
 and pre-push requires a full clone. Never use `--allow-missing-key` or
 `--no-verify` for publication. Set `REPOSITORY_HYGIENE_PYTHON` to select a local
@@ -1150,9 +1151,10 @@ already committed private content. Findings redact matched values/private paths.
 The Tests workflow scans for secret patterns without a key. The keyed workflow
 uses the event's main SHA and the key from the `repository-hygiene`
 environment. Its scan reports the outcome and the two SHAs. Use the default
-output of the local checker to see finding details. Use **Keyed repository
-hygiene result** as the required check after verifying it on GitHub. The
-key-free tag job checks whether a tag points into `main` history.
+output of the local checker to see finding details. **Keyed repository hygiene
+result** reports the trusted scan outcome after publication. The owner decides
+whether to require it after testing GitHub's behavior. The key-free tag job
+checks whether a tag points into `main` history.
 See the [owner rollout procedure](hygiene-keyed-rollout.md).
 
 ## Query Completeness

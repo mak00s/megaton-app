@@ -86,7 +86,7 @@ def test_summary_only_reports_failure_without_exposing_findings(repo, capsys):
         "- a.txt:3: forbidden private identifier",
         f"- {commit}: forbidden identifier in commit message",
         "- tag fixture-tag: forbidden identifier in tag",
-        f"- {commit}: a.txt: forbidden private identifier in file history",
+        "- a.txt: forbidden private identifier in file history",
     ]
     assert hygiene.main(["--history", "--summary-only"]) == 1
     output = capsys.readouterr()
@@ -100,7 +100,7 @@ def test_summary_only_hides_git_errors(tmp_path, monkeypatch, capfd):
     assert hygiene.main(["--history", "--summary-only"]) == 1
     output = capfd.readouterr()
     assert output.err == ""
-    assert output.out == "Repository hygiene check did not complete.\n"
+    assert output.out == "Repository hygiene check failed.\n"
 
 
 def test_summary_only_hides_unexpected_exceptions(repo, monkeypatch, capsys):
@@ -110,7 +110,7 @@ def test_summary_only_hides_unexpected_exceptions(repo, monkeypatch, capsys):
     monkeypatch.setattr(hygiene, "check_tracked_files", broken_scan)
     assert hygiene.main(["--summary-only"]) == 1
     output = capsys.readouterr()
-    assert output.out == "Repository hygiene check did not complete.\n"
+    assert output.out == "Repository hygiene check failed.\n"
     assert output.err == ""
     with pytest.raises(RuntimeError, match="input fragment"):
         hygiene.main([])
@@ -199,6 +199,26 @@ def test_prepush_hook_checks_committed_history_not_clean_working_copy(repo):
     assert WORD.encode() not in result.stdout + result.stderr
 
 
+def test_prepush_includes_unreferenced_outgoing_oid(repo):
+    _install_fixture_hooks(repo)
+    _git(repo, "remote", "add", "origin", str(repo))
+    (repo / "a.txt").write_bytes(b"\0\xff" + WORD.encode())
+    _git(repo, "-c", "core.hooksPath=/dev/null", "commit", "-qam", "outgoing object")
+    oid = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    _git(repo, "reset", "--hard", "main")
+    assert hygiene.main(["--history"]) == 0
+
+    result = subprocess.run(
+        [str(repo / ".githooks/pre-push")], cwd=repo, capture_output=True, text=True,
+        input=f"(delete) {'0' * len(oid)} refs/heads/deleted {oid}\n"
+              f"{oid} {oid} refs/heads/new {'0' * len(oid)}\n",
+        env={**os.environ, "REPOSITORY_HYGIENE_PYTHON": sys.executable, "GIT_ALLOW_PROTOCOL": "file"},
+    )
+    assert result.returncode == 1
+    assert "a.txt: forbidden private identifier in file history" in result.stdout
+    assert WORD not in result.stdout + result.stderr
+
+
 def test_hook_without_key_fails_closed(repo):
     _install_fixture_hooks(repo)
     env = dict(os.environ)
@@ -268,6 +288,59 @@ def test_removed_file_version_is_still_reported_without_echoing_it(repo, capsys)
     output = capsys.readouterr().out
     assert "a.txt: forbidden private identifier in file history" in output
     assert WORD not in output
+
+
+@pytest.mark.parametrize("prefix", [b"\0\xff", b"+++ ", b"--- "])
+def test_history_scans_raw_blob_once_after_deletion(repo, capsys, prefix):
+    contents = prefix + WORD.encode() + b"\n"
+    for name in ("first.bin", "second.bin"):
+        (repo / name).write_bytes(contents)
+    _git(repo, "add", "first.bin", "second.bin")
+    _git(repo, "commit", "-qm", "fixture blobs")
+    _git(repo, "rm", "-q", "first.bin", "second.bin")
+    _git(repo, "commit", "-qm", "delete fixture blobs")
+    assert hygiene.main([]) == 0
+    capsys.readouterr()
+    assert hygiene.main(["--history"]) == 1
+    output = capsys.readouterr().out
+    assert output.count("forbidden private identifier in file history") == 1
+    assert WORD not in output
+
+
+def test_history_checks_all_tree_paths_of_shared_blob(repo, capsys):
+    original = (repo / "a.txt").read_bytes()
+    path = f"{WORD}.txt"
+    (repo / path).write_bytes(original)
+    _git(repo, "add", path)
+    _git(repo, "commit", "-qm", "add alias")
+    _git(repo, "rm", "-q", path)
+    _git(repo, "commit", "-qm", "remove alias")
+    assert hygiene.main(["--history"]) == 1
+    output = capsys.readouterr().out
+    assert "forbidden path in file history" in output
+    assert WORD not in output
+
+
+def test_history_rejects_oversized_blob(repo, monkeypatch, capsys):
+    monkeypatch.setattr(hygiene, "MAX_HISTORY_BLOB_BYTES", 64)
+    (repo / "large.bin").write_bytes(b"\0" * 65)
+    _git(repo, "add", "large.bin")
+    _git(repo, "commit", "-qm", "fixture exceeds scan limit")
+    _git(repo, "rm", "-q", "large.bin")
+    _git(repo, "commit", "-qm", "delete large fixture")
+    assert hygiene.main(["--history"]) == 1
+    assert "large.bin: cannot inspect history blob" in capsys.readouterr().out
+    assert hygiene.main(["--history", "--summary-only"]) == 1
+    assert capsys.readouterr().out == "Repository hygiene check failed.\n"
+
+
+def test_git_environment_excludes_key_and_disables_replace_objects(monkeypatch):
+    monkeypatch.setenv(hygiene.KEY_FILE_ENV, "fixture-path")
+    monkeypatch.setenv("GIT_NO_REPLACE_OBJECTS", "0")
+    env = hygiene._git_env()
+    assert hygiene.KEY_ENV not in env
+    assert hygiene.KEY_FILE_ENV not in env
+    assert env["GIT_NO_REPLACE_OBJECTS"] == "1"
 
 
 @pytest.mark.parametrize("where", ["message", "author", "committer", "tag", "path"])
@@ -386,19 +459,26 @@ def test_keyed_workflow_only_loads_trusted_code():
         "push": {"branches": ["main"]}, "pull_request_target": {"branches": ["main"]},
     }
     assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["env"] == {"GIT_NO_REPLACE_OBJECTS": "1"}
+    assert set(workflow["jobs"]) == {"repository-hygiene-keyed", "repository-hygiene-result"}
     job = workflow["jobs"]["repository-hygiene-keyed"]
     assert "permissions" not in job
     assert job["environment"] == "repository-hygiene"
     condition = job["if"]
-    assert "fromJSON(vars.HYGIENE_TRUSTED_ACTORS || '[]')[0] &&" in condition
+    assert "vars.HYGIENE_TRUSTED_ACTORS != ''" in condition
     assert "github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id" in condition
-    for actor in ("github.actor", "github.event.pull_request.user.login"):
-        assert f"contains(fromJSON(vars.HYGIENE_TRUSTED_ACTORS), {actor})" in condition
 
-    checkout, setup, fetch, scan = job["steps"]
-    assert [step["uses"].split("@")[0] for step in job["steps"] if "uses" in step] == [
+    validate, checkout, setup, fetch, scan = job["steps"]
+    steps = [step for entry in workflow["jobs"].values() for step in entry["steps"]]
+    assert [step["uses"].split("@")[0] for step in steps if "uses" in step] == [
         "actions/checkout", "actions/setup-python",
     ]
+    assert validate["env"] == {
+        "TRUSTED_ACTORS": "${{ vars.HYGIENE_TRUSTED_ACTORS }}",
+        "EVENT_ACTOR": "${{ github.actor }}",
+        "TRIGGERING_ACTOR": "${{ github.triggering_actor }}",
+        "PR_AUTHOR": "${{ github.event.pull_request.user.login }}",
+    }
     assert checkout["with"] == {
         "ref": "${{ github.sha }}",
         "fetch-depth": 0,
@@ -411,11 +491,12 @@ def test_keyed_workflow_only_loads_trusted_code():
         "PR_NUMBER": "${{ github.event.pull_request.number }}",
         "PR_HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
     }
-    assert 'git fetch --no-tags origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr/head"' in fetch["run"]
+    assert 'git fetch --no-tags --no-recurse-submodules origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr/head"' in fetch["run"]
     assert '!= "$PR_HEAD_SHA"' in fetch["run"] and "exit 1" in fetch["run"]
     assert all("${{" not in step.get("run", "") for step in job["steps"])
     assert "git checkout" not in source and "git switch" not in source
     assert source.count("secrets.REPOSITORY_HYGIENE_KEY") == 1
+    assert [step for step in steps if "secrets.REPOSITORY_HYGIENE_KEY" in str(step)] == [scan]
     assert scan["env"]["REPOSITORY_HYGIENE_KEY"] == "${{ secrets.REPOSITORY_HYGIENE_KEY }}"
     assert scan["run"].endswith("--history --summary-only\n")
     assert "$GITHUB_OUTPUT" in scan["run"] and "$GITHUB_STEP_SUMMARY" in scan["run"]
@@ -423,6 +504,34 @@ def test_keyed_workflow_only_loads_trusted_code():
         "trusted_sha": "${{ steps.scan.outputs.trusted_sha }}",
         "scanned_sha": "${{ steps.scan.outputs.scanned_sha }}",
     }
+
+
+@pytest.mark.parametrize(("allowlist", "event", "rerun", "expected"), [
+    ('["agent","author"]', "pull_request_target", "agent", 0),
+    ('["agent","author"]', "pull_request_target", "other", 1),
+    ('["agent","author","reviewer"]', "pull_request_target", "reviewer", 0),
+    ('["other-agent","other-author"]', "pull_request_target", "agent", 1),
+    ('["AGENT","author"]', "pull_request_target", "agent", 1),
+    ('"agent author"', "pull_request_target", "agent", 1),
+    ('{"agent": "author"}', "pull_request_target", "agent", 1),
+    ('["agent","author",1]', "pull_request_target", "agent", 1),
+    ("invalid", "push", "agent", 1),
+    ("[]", "push", "agent", 1),
+    ('["author"]', "push", "agent", 0),
+])
+def test_keyed_actor_validator_uses_exact_membership(allowlist, event, rerun, expected):
+    _, workflow = _workflow("hygiene-keyed.yml")
+    validate = workflow["jobs"]["repository-hygiene-keyed"]["steps"][0]
+    env = {
+        **os.environ, "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
+        "TRUSTED_ACTORS": allowlist, "GITHUB_EVENT_NAME": event, "EVENT_ACTOR": "agent",
+        "TRIGGERING_ACTOR": rerun, "PR_AUTHOR": "author",
+    }
+    env.pop(hygiene.KEY_ENV, None)
+    result = subprocess.run(["bash", "-e", "-c", validate["run"]], env=env, capture_output=True)
+    assert result.returncode == expected
+    assert result.stderr == (b"Repository hygiene check failed.\n" if expected else b"")
+    assert result.stdout == b""
 
 
 @pytest.mark.parametrize(("result", "exit_code"), [
@@ -467,7 +576,7 @@ def test_tag_push_requires_commit_in_main_history(repo):
 
 def test_keyed_pr_fetch_scans_head_without_checkout(repo):
     _, workflow = _workflow("hygiene-keyed.yml")
-    _, _, fetch, scan = workflow["jobs"]["repository-hygiene-keyed"]["steps"]
+    _, _, _, fetch, scan = workflow["jobs"]["repository-hygiene-keyed"]["steps"]
     _write_fixture_checker(repo)
     main_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     _git(repo, "switch", "-qc", "fixture-pr")
@@ -487,7 +596,7 @@ def test_keyed_pr_fetch_scans_head_without_checkout(repo):
 
     old_run = fetch_head(main_sha)
     assert old_run.returncode == 1
-    assert old_run.stdout == b"Repository hygiene check did not complete.\n"
+    assert old_run.stdout == b"Repository hygiene check failed.\n"
     assert old_run.stderr == b""
     assert fetch_head(head).returncode == 0
     _git(repo, "update-ref", "-d", "refs/pull/1/head")

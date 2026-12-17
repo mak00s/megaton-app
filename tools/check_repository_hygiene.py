@@ -2,8 +2,8 @@
 
 Default mode checks tracked and nonignored untracked files. ``--staged`` checks
 the actual index blobs, not their working copies. ``--history`` also
-checks every commit reachable from any ref: file versions, paths, commit
-messages, author/committer identities and annotated tag messages. Findings
+checks objects reachable from any ref or an explicit ``--history-oid``: file
+versions, paths, commit messages, author/committer identities and tags. Findings
 show their location by default. Use ``--summary-only`` for the outcome only.
 
 The denylist is stored as HMAC-SHA256 values under a private key, because a
@@ -31,6 +31,8 @@ KEY_FILE_ENV = "REPOSITORY_HYGIENE_KEY_FILE"
 DEFAULT_KEY_FILE = Path.home() / ".config" / "megaton-app" / "repository-hygiene.key"
 # Detects a wrong or truncated key, which would otherwise pass everything.
 KEY_CHECK_TEXT = "megaton-app repository hygiene key check"
+MAX_HISTORY_BLOB_BYTES = 5 * 1024 * 1024
+OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 KEY_CHECK_MAC = "710186edca67cc8a71d72d9b22496e2300ec8f89810b945946f252216cbef530"
 
 # HMAC-SHA256(key, casefolded identifier). Useless for recovery without the key.
@@ -134,11 +136,18 @@ def _is_forbidden(token: str) -> bool:
 
 
 def _has_forbidden(text: str) -> bool:
-    return any(_is_forbidden(token) for token in TOKEN_RE.findall(text))
+    return _KEY is not None and any(_is_forbidden(match[0]) for match in TOKEN_RE.finditer(text))
+
+
+def _git_env() -> dict[str, str]:
+    env = {name: value for name, value in os.environ.items() if name not in (KEY_ENV, KEY_FILE_ENV)}
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    return env
 
 
 def _git_output(*args: str) -> bytes:
-    return subprocess.check_output(["git", *args], stderr=subprocess.PIPE)
+    return subprocess.check_output(["git", *args], stderr=subprocess.PIPE, env=_git_env())
 
 
 def _git(*args: str) -> str:
@@ -197,11 +206,82 @@ def check_index() -> list[str]:
     return findings
 
 
-def check_history() -> list[str]:
-    """Check everything reachable from any ref, not only the checked-out tree."""
+class HistoryScanError(ValueError):
+    """A reachable object could not be inspected."""
+
+
+def _tree_has_private_path(data: bytes, oid_width: int) -> bool:
+    # rev-list prints one path per object. Every tree entry matters even when
+    # another path points to the same blob or subtree.
+    offset = 0
+    while offset < len(data):
+        mode_end = data.index(b" ", offset)
+        name_end = data.index(b"\0", mode_end + 1)
+        if _has_forbidden(data[mode_end + 1:name_end].decode("utf-8", errors="replace")):
+            return True
+        offset = name_end + 1 + oid_width
+    return False
+
+
+def _check_history_objects(extra_oids: list[str], named_tags: set[str]) -> list[str]:
+    objects = _git("rev-list", "--objects", "--all", *extra_oids, "--")
+    findings: list[str] = []
+    with subprocess.Popen(
+        ["git", "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, env=_git_env(),
+    ) as batch:
+        assert batch.stdin is not None and batch.stdout is not None
+        try:
+            for entry in objects.split("\n"):
+                if not entry:
+                    continue
+                oid, _, path = entry.partition(" ")
+                if not OID_RE.fullmatch(oid):
+                    raise HistoryScanError("invalid object ID in history")
+                batch.stdin.write(f"{oid}\n".encode("ascii"))
+                batch.stdin.flush()
+                header = batch.stdout.readline().split()
+                if len(header) != 3 or header[0] != oid.encode("ascii"):
+                    raise HistoryScanError(f"cannot read history object {oid}")
+                _, kind, size_field = header
+                size = int(size_field)
+                label = "<redacted path>" if _has_forbidden(path) else path or f"blob {oid}"
+                if kind == b"blob" and size > MAX_HISTORY_BLOB_BYTES:
+                    raise HistoryScanError(
+                        f"{label}: cannot inspect history blob {oid} "
+                        f"({size} bytes exceeds {MAX_HISTORY_BLOB_BYTES} byte limit)"
+                    )
+                data = batch.stdout.read(size)
+                if len(data) != size or batch.stdout.read(1) != b"\n":
+                    raise HistoryScanError(f"incomplete history object {oid}")
+                if kind == b"blob":
+                    text = data.decode("utf-8", errors="replace")
+                    if _has_forbidden(text):
+                        findings.append(f"{label}: forbidden private identifier in file history")
+                    for name, pattern in SECRET_PATTERNS.items():
+                        if pattern.search(text):
+                            findings.append(f"{label}: possible {name} in a past file version")
+                elif kind == b"tree" and _tree_has_private_path(data, len(oid) // 2):
+                    findings.append(f"tree {oid[:12]}: <redacted path>: forbidden path in file history")
+                elif kind == b"tag" and oid not in named_tags:
+                    tag_details = data.decode("utf-8", errors="replace").partition("\ntag ")[2]
+                    if _has_forbidden(tag_details):
+                        findings.append(f"tag object {oid[:12]}: forbidden identifier in tag")
+        except BaseException:
+            batch.kill()
+            raise
+        batch.stdin.close()
+        if batch.wait() != 0:
+            raise HistoryScanError("cannot read history objects")
+    return findings
+
+
+def check_history(extra_oids: list[str]) -> list[str]:
+    """Check objects reachable from refs and any explicitly supplied OIDs."""
     findings: list[str] = []
     marker = "\x1e"
-    log = _git("log", "--all", f"--format={marker}%H%n%an <%ae>%n%cn <%ce>%n%B")
+    log = _git("log", "--all", "--no-patch", "--no-ext-diff", "--no-textconv",
+               f"--format={marker}%H%n%an <%ae>%n%cn <%ce>%n%B", *extra_oids, "--")
     for entry in log.split(marker)[1:]:
         commit, author, committer, *message = entry.split("\n")
         if _has_forbidden(author) or _has_forbidden(committer):
@@ -209,50 +289,23 @@ def check_history() -> list[str]:
         if _has_forbidden("\n".join(message)):
             findings.append(f"{commit[:12]}: forbidden identifier in commit message")
 
-    tags = _git("for-each-ref", "refs/tags", f"--format={marker}%(refname:short)%00%(taggername) %(taggeremail)%00%(contents)")
+    tags = _git("for-each-ref", "refs/tags",
+                f"--format={marker}%(objectname)%00%(refname:short)%00%(taggername) %(taggeremail)%00%(contents)")
+    named_tags: set[str] = set()
     for entry in tags.split(marker)[1:]:
-        name, tagger, contents = entry.split("\0", 2)
+        oid, name, tagger, contents = entry.split("\0", 3)
+        named_tags.add(oid)
         if _has_forbidden(name) or _has_forbidden(tagger) or _has_forbidden(contents):
             label = "<redacted>" if _has_forbidden(name) else name
             findings.append(f"tag {label}: forbidden identifier in tag")
 
-    commit = ""
-    path = ""
-    reported: set[tuple[str, str, str]] = set()
-    added: dict[tuple[str, str], list[str]] = {}
-    patch = _git("log", "--all", "-p", "--no-color", "--no-ext-diff", "--no-textconv",
-                 "--full-history", "-m", f"--format={marker}%H")
-    # Not splitlines(): it would also break lines on the record marker itself.
-    for line in patch.split("\n"):
-        if line.startswith(marker):
-            commit = line[1:13]
-            continue
-        if line.startswith("diff --git "):
-            path = line.split(" b/", 1)[-1]
-            if _has_forbidden(line):
-                path = "<redacted path>"
-                reported.add((commit, "<redacted path>", "forbidden path"))
-            continue
-        if line.startswith(("+++", "---")) or not line.startswith(("+", "-")):
-            continue
-        if _has_forbidden(line[1:]):
-            reported.add((commit, path, "forbidden private identifier in file history"))
-        if line.startswith("+"):
-            added.setdefault((commit, path), []).append(line[1:])
-    findings.extend(f"{commit}: {path}: {kind}" for commit, path, kind in sorted(reported))
-    # Join per commit and file so a multi-line secret is seen whole, without
-    # stitching unrelated versions together into a false match.
-    for (c, p), lines in sorted(added.items()):
-        text = "\n".join(lines)
-        for label, pattern in SECRET_PATTERNS.items():
-            if pattern.search(text):
-                findings.append(f"{c}: {p}: possible {label} in a past file version")
+    findings.extend(_check_history_objects(extra_oids, named_tags))
     return findings
 
 
 def _report_incomplete(reason: str, *, summary_only: bool) -> int:
     if summary_only:
-        print("Repository hygiene check did not complete.")
+        print("Repository hygiene check failed.")
     else:
         print(f"Repository hygiene check failed:\n- {reason}")
     return 1
@@ -274,12 +327,14 @@ def _run_checks(args: argparse.Namespace) -> int:
     elif not hmac.compare_digest(_token_mac(KEY_CHECK_TEXT), KEY_CHECK_MAC):
         return _report_incomplete("denylist key does not match this repository's denylist",
                                   summary_only=args.summary_only)
-    findings = check_index() if args.staged else check_tracked_files(include_untracked=True)
+    history = []
     if args.history:
         if _git("rev-parse", "--is-shallow-repository").strip() == "true":
             return _report_incomplete("--history requires a full clone (fetch-depth: 0)",
                                       summary_only=args.summary_only)
-        findings.extend(check_history())
+        history = check_history(args.history_oid)
+    findings = check_index() if args.staged else check_tracked_files(include_untracked=True)
+    findings.extend(history)
 
     if findings:
         if args.summary_only:
@@ -303,6 +358,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--staged", action="store_true", help="check actual index blobs before commit")
     parser.add_argument(
+        "--history-oid", action="append", default=[], metavar="OID",
+        help="include objects reachable from this full object ID in the history scan",
+    )
+    parser.add_argument(
         "--history",
         action="store_true",
         help="also check all commits, identities, messages and tags (needs a full clone)",
@@ -319,7 +378,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
+        if args.history_oid and (
+            not args.history or any(not OID_RE.fullmatch(oid) for oid in args.history_oid)
+        ):
+            return _report_incomplete("--history-oid requires --history and full object IDs",
+                                      summary_only=args.summary_only)
         return _run_checks(args)
+    except HistoryScanError as error:
+        return _report_incomplete(str(error), summary_only=args.summary_only)
     except (Exception, KeyboardInterrupt) as error:
         if args.summary_only:
             return _report_incomplete("", summary_only=True)

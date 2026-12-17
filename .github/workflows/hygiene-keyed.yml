@@ -11,21 +11,49 @@ on:
 permissions:
   contents: read
 
+env:
+  GIT_NO_REPLACE_OBJECTS: '1'
+
 jobs:
   repository-hygiene-keyed:
     if: >-
-      ${{ fromJSON(vars.HYGIENE_TRUSTED_ACTORS || '[]')[0] &&
+      ${{ vars.HYGIENE_TRUSTED_ACTORS != '' && vars.HYGIENE_TRUSTED_ACTORS != '[]' &&
           (github.event_name == 'push' ||
            (github.event_name == 'pull_request_target' &&
-            github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id &&
-            contains(fromJSON(vars.HYGIENE_TRUSTED_ACTORS), github.actor) &&
-            contains(fromJSON(vars.HYGIENE_TRUSTED_ACTORS), github.event.pull_request.user.login))) }}
+            github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id)) }}
     runs-on: ubuntu-latest
     environment: repository-hygiene
     outputs:
       trusted_sha: ${{ steps.scan.outputs.trusted_sha }}
       scanned_sha: ${{ steps.scan.outputs.scanned_sha }}
     steps:
+      - name: Validate trusted actors
+        env:
+          TRUSTED_ACTORS: ${{ vars.HYGIENE_TRUSTED_ACTORS }}
+          EVENT_ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          python3 -I - <<'PY'
+          import json
+          import os
+
+          try:
+              actors = json.loads(os.environ["TRUSTED_ACTORS"])
+          except ValueError:
+              actors = None
+
+          valid = isinstance(actors, list) and actors and all(
+              isinstance(actor, str) and actor for actor in actors
+          )
+          if not valid or (
+              os.environ["GITHUB_EVENT_NAME"] == "pull_request_target"
+              and any(os.environ[name] not in actors
+                      for name in ("EVENT_ACTOR", "TRIGGERING_ACTOR", "PR_AUTHOR"))
+          ):
+              raise SystemExit("Repository hygiene check failed.")
+          PY
+
       - name: Checkout trusted main commit
         uses: actions/checkout@v5 # TODO(owner): pin to a commit SHA
         with:
@@ -45,9 +73,9 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          if ! git fetch --no-tags origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr/head" >/dev/null 2>&1 ||
+          if ! git fetch --no-tags --no-recurse-submodules origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr/head" >/dev/null 2>&1 ||
              [ "$(git rev-parse --verify refs/remotes/pr/head 2>/dev/null)" != "$PR_HEAD_SHA" ]; then
-            echo "Repository hygiene check did not complete."
+            echo "Repository hygiene check failed."
             exit 1
           fi
 

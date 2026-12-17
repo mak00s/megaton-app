@@ -2,6 +2,14 @@
 set -eu
 cd "$(git rev-parse --show-toplevel)"
 export GIT_NO_REPLACE_OBJECTS=1
+# Git supplies one record per update. Deletions have an all-zero local OID.
+set -- --history
+while read -r local_ref local_oid remote_ref remote_oid; do
+    case "$local_oid" in
+        ''|*[!0-9a-f]*) echo "Repository hygiene check failed: invalid local OID." >&2; exit 1 ;;
+        *[!0]*) set -- "$@" --history-oid "$local_oid" ;;
+    esac
+done
 # Verify FETCH_HEAD against a ref written only by this fetch.
 fetched_ref="refs/hygiene/pre-push/$$"
 trap 'git update-ref -d "$fetched_ref"' EXIT
@@ -19,4 +27,4 @@ checker=$(git show "$fetched_sha:tools/check_repository_hygiene.py") || {
     echo "Repository hygiene check failed: cannot load checker from fetched main." >&2
     exit 1
 }
-printf '%s\n' "$checker" | "${REPOSITORY_HYGIENE_PYTHON:-python3}" -I - --history
+printf '%s\n' "$checker" | "${REPOSITORY_HYGIENE_PYTHON:-python3}" -I - "$@"
