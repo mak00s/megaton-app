@@ -163,7 +163,10 @@ def _apply(args: argparse.Namespace) -> None:
     path = Path(args.checker)
     if path.is_symlink():
         raise InputError("The checker update target must not be a symbolic link.")
-    path = path.resolve(strict=True)
+    resolved = path.resolve(strict=True)
+    if resolved != Path(os.path.abspath(path)):
+        raise InputError("The checker update target must not resolve to a different path.")
+    path = resolved
     prefix, existing, suffix = _checker_data(path)
     incoming = _validated_sets(json.loads(Path(args.apply).read_text(encoding="utf-8"),
                                           object_pairs_hook=_unique_fields))

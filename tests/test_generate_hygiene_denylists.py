@@ -52,12 +52,12 @@ def _sets(inputs):
 
 
 def test_generate_and_verify_same_source_for_both_keys(inputs, monkeypatch, capsys):
-    inputs[1].write_text(inputs[1].read_text() + "zz-fixture\nzz.fixture\n")
+    inputs[1].write_text(inputs[1].read_text() + "zz-fixture\nzz.fixture\nStraße\n")
     args = _arguments(inputs)
     assert generate.main(_generate_args(inputs)) == 0
     output = capsys.readouterr()
     assert output.err.splitlines() == [
-        f"ci: 4; list version {VERSION}", f"dev-a: 4; list version {VERSION}",
+        f"ci: 5; list version {VERSION}", f"dev-a: 5; list version {VERSION}",
     ]
     for private in (KEY_A, KEY_B, IDENTIFIER, IDENTIFIER.upper(), "zzworkshop"):
         assert private not in output.out + output.err
@@ -69,13 +69,13 @@ def test_generate_and_verify_same_source_for_both_keys(inputs, monkeypatch, caps
     assert all(private not in public_data for private in (KEY_A, KEY_B, IDENTIFIER))
     monkeypatch.setattr(hygiene, "DENYLISTS", sets)
     draft = inputs[0].parent / "draft.txt"
-    draft.write_text(f"{IDENTIFIER.upper()}\nbefore zz-fixture after\nzz.fixture\n")
+    draft.write_text(f"{IDENTIFIER.upper()}\nbefore zz-fixture after\nzz.fixture\nSTRASSE\n")
     for name, key in (("ci", KEY_A), ("dev-a", KEY_B)):
-        assert len(sets[name]["tokens"]) == 4
+        assert len(sets[name]["tokens"]) == 5
         monkeypatch.setenv(hygiene.KEY_ENV, key)
         assert hygiene.main(["--expect-set", name, "--text-file", str(draft)]) == 1
         assert capsys.readouterr().out.splitlines()[1:] == [
-            f"- text file 1:{line}: forbidden private identifier" for line in (1, 2, 3)
+            f"- text file 1:{line}: forbidden private identifier" for line in (1, 2, 3, 4)
         ]
 
     candidate = inputs[0] / "candidate.py"
@@ -185,7 +185,9 @@ def test_apply_requires_explicit_policy_for_sets_absent_from_json(inputs, monkey
     assert generate._checker_data(candidate)[1] == {"ci": initial["ci"]}
 
 
-@pytest.mark.parametrize("invalid", ["@sample", "_sample", "sample-", "sample.", "separate sample"])
+@pytest.mark.parametrize("invalid", [
+    "@sample", "_sample", "sample-", "sample.", "separate sample", "İdemo", "ıdemo",
+])
 def test_invalid_identifier_reports_only_line(inputs, capsys, invalid):
     inputs[1].write_text(f"{IDENTIFIER}\n{invalid}\n")
     assert generate.main(_generate_args(inputs)) == 1
@@ -207,6 +209,20 @@ def test_apply_rejects_symlink_target(inputs, capsys):
     assert generate.main(["--apply", str(data), "--checker", str(link)]) == 1
     assert capsys.readouterr().err == "The checker update target must not be a symbolic link.\n"
     assert link.is_symlink()
+    assert target.read_bytes() == original
+
+
+def test_apply_rejects_symlink_parent(inputs, capsys):
+    target = inputs[0] / "checker.py"
+    _write_candidate(target, _sets(inputs))
+    original = target.read_bytes()
+    link = target.parent.with_name("linked-checkout")
+    link.symlink_to(target.parent, target_is_directory=True)
+    assert generate.main(_generate_args(inputs)) == 0
+    capsys.readouterr()
+    data = inputs[0].parent / "sets.json"
+    assert generate.main(["--apply", str(data), "--checker", str(link / target.name)]) == 1
+    assert capsys.readouterr().err == "The checker update target must not resolve to a different path.\n"
     assert target.read_bytes() == original
 
 

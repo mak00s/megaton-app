@@ -131,7 +131,7 @@ same-repository PR route if that requirement blocks their merges.
   new checker and stops on `legacy` because it cannot opt in to the
   retiring set. A stale pre-commit can still pass against an older
   `origin/main`.
-- **6.2 — Generate from reviewed main.** Export the freshly reviewed
+- **6.2 — Generate and verify from reviewed main.** Export the freshly reviewed
   `main` SHA into an owner-only environment inaccessible to development
   accounts, including accounts running Agents and development hooks.
   Keep the private identifier list and all three keys there for generation
@@ -141,15 +141,15 @@ same-repository PR route if that requirement blocks their merges.
   and identifier logic. Keep the generator, its checker, and their
   dependencies from the same reviewed SHA. Never use an unmerged
   worktree's generator or import its checker for private inputs.
-  Prepare three distinct owner-controlled keys for `ci`, `dev-a` and
-  `dev-b`, each destined only for its assigned location. Pass the private
-  inputs only to the isolated execution. Record the reviewed SHA and
-  return only the public JSON and a non-sensitive summary to development.
-  Provision the CI key in the GitHub environment and each development
-  key on its assigned machine. Keep the three keys together only inside
-  the owner-only environment.
+  Prepare the three keys for `ci`, `dev-a` and `dev-b` inside the owner-only
+  environment. Use those keys there for generation and verification.
+  Record the reviewed SHA and return only the public JSON and a
+  non-sensitive summary to development. Keep the existing development
+  keys in service through PR B so its push checks can use `legacy`.
+  Install the new keys in steps 6.4 and 6.5.
 - **6.3 — PR B.** Apply the JSON to the marked block, explicitly retaining
-  `legacy`. Check that the PR B diff is confined to the marked block.
+  `legacy`. Before applying, confirm the target is the checker file in the
+  intended development clone. Check that the PR B diff is confined to the marked block.
   Before merging, export the checker at the candidate SHA with
   `git show "${candidate_sha}:tools/check_repository_hygiene.py" > candidate-checker.py`.
   Transfer that file to the owner-only environment as **data** and verify
@@ -163,7 +163,7 @@ same-repository PR route if that requirement blocks their merges.
   Use an approved `main` update and a fresh event on an eligible PR
   to verify CI. Record and compare both trusted and scanned SHAs with
   the events. CI requires `ci` and rejects the `legacy` key.
-- **6.5 — Switch one development machine at a time.** Replace its key
+- **6.5 — Switch one development machine at a time.** Install only that machine's key
   file and write its assigned set on one line in
   `~/.config/megaton-app/repository-hygiene.set`. This selector location
   stays fixed when the key path is overridden. Run publication checks

@@ -1156,9 +1156,9 @@ use `python3 -I tools/generate_hygiene_denylists.py` from an isolated export
 of the reviewed main SHA. Use public JSON to apply the generated definitions
 and verify the candidate as data from the same trusted export.
 
-Check a draft before publishing it with
-`python3 -I tools/check_repository_hygiene.py --expect-set dev-a --text-file /path/to/draft.txt`.
+Check a draft before publishing it with `hygiene_check --expect-set dev-a --text-file /path/to/draft.txt`.
 Use the site's assigned set name and repeat `--text-file` for multiple drafts. It scans contents only.
+This command is available once the checker with `--text-file` is merged and `origin/main` is refreshed.
 
 The installer preserves custom hook setups; integrate the checks manually if it
 refuses. `core.hooksPath=.githooks` is local config and must be installed in each

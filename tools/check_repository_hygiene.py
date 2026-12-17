@@ -171,8 +171,12 @@ def _identifier_round_trips(identifier: str, key: bytes, mac: str) -> bool:
     def match_token(token: str) -> bool:
         return _matches_forbidden(token, key, macs)
 
-    return all(_has_forbidden(text, match_token=match_token)
-               for text in (identifier, f"before {identifier} after"))
+    spellings = dict.fromkeys((identifier, identifier.casefold(), identifier.lower(), identifier.upper()))
+    return all(
+        _has_forbidden(text, match_token=match_token)
+        for spelling in spellings
+        for text in (spelling, f"before {spelling} after")
+    )
 
 
 def _git_env() -> dict[str, str]:
@@ -452,8 +456,13 @@ def _run_checks(args: argparse.Namespace) -> int:
     return 0
 
 
+class _PublicArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        self.exit(2, "Invalid arguments. See --help.\n")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = _PublicArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--staged", action="store_true", help="check actual index blobs before commit")
     parser.add_argument(
         "--text-file", action="append", metavar="PATH", help="check draft contents without scanning the repository",

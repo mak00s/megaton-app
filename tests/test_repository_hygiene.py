@@ -199,6 +199,17 @@ def test_text_file_read_error_omits_path(tmp_path, capsys):
     assert capsys.readouterr().out == "Repository hygiene check failed:\n- cannot read text file 1\n"
 
 
+@pytest.mark.parametrize("extra", ["unquoted", "--private-path"])
+def test_text_file_argument_error_omits_path(tmp_path, monkeypatch, capsys, extra):
+    monkeypatch.setattr(hygiene, "load_key", lambda: pytest.fail("invalid arguments must not load the key"))
+    with pytest.raises(SystemExit) as error:
+        hygiene.main(["--text-file", str(tmp_path / f"{WORD}.txt"), f"{extra}/{WORD}.txt"])
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err == "Invalid arguments. See --help.\n"
+
+
 def test_summary_only_requires_expected_set_before_loading_key(monkeypatch, capsys):
     monkeypatch.setattr(hygiene, "load_key", lambda: pytest.fail("must check the expected set first"))
     assert hygiene.main(["--summary-only"]) == 1
