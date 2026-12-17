@@ -1,0 +1,77 @@
+# Never check out or execute PR code in this job.
+# Never restore caches or consume artifacts. Do not grant additional permissions.
+name: Keyed repository hygiene
+
+on:
+  push:
+    branches: [main]
+  pull_request_target:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  repository-hygiene-keyed:
+    if: >-
+      ${{ fromJSON(vars.HYGIENE_TRUSTED_ACTORS || '[]')[0] &&
+          (github.event_name == 'push' ||
+           (github.event_name == 'pull_request_target' &&
+            github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id &&
+            contains(fromJSON(vars.HYGIENE_TRUSTED_ACTORS), github.actor) &&
+            contains(fromJSON(vars.HYGIENE_TRUSTED_ACTORS), github.event.pull_request.user.login))) }}
+    runs-on: ubuntu-latest
+    environment: repository-hygiene
+    outputs:
+      trusted_sha: ${{ steps.scan.outputs.trusted_sha }}
+      scanned_sha: ${{ steps.scan.outputs.scanned_sha }}
+    steps:
+      - name: Checkout trusted main commit
+        uses: actions/checkout@v5 # TODO(owner): pin to a commit SHA
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v6 # TODO(owner): pin to a commit SHA
+        with:
+          python-version-file: '.python-version'
+
+      - name: Fetch and verify PR head
+        if: github.event_name == 'pull_request_target'
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if ! git fetch --no-tags origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr/head" >/dev/null 2>&1 ||
+             [ "$(git rev-parse --verify refs/remotes/pr/head 2>/dev/null)" != "$PR_HEAD_SHA" ]; then
+            echo "Repository hygiene check did not complete."
+            exit 1
+          fi
+
+      - name: Scan history
+        id: scan
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPOSITORY_HYGIENE_KEY: ${{ secrets.REPOSITORY_HYGIENE_KEY }}
+          REPOSITORY_HYGIENE_KEY_FILE: /dev/null
+        run: |
+          scanned_sha="${PR_HEAD_SHA:-$GITHUB_SHA}"
+          # --history includes refs/remotes/pr/head without checking it out.
+          printf 'trusted_sha=%s\nscanned_sha=%s\n' "$GITHUB_SHA" "$scanned_sha" >> "$GITHUB_OUTPUT"
+          printf 'Trusted main SHA `%s`\n\nScanned SHA `%s`\n' "$GITHUB_SHA" "$scanned_sha" >> "$GITHUB_STEP_SUMMARY"
+          python -I tools/check_repository_hygiene.py --history --summary-only
+
+  repository-hygiene-result:
+    name: Keyed repository hygiene result
+    if: always()
+    needs: repository-hygiene-keyed
+    permissions: {}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require successful keyed scan
+        env:
+          KEYED_RESULT: ${{ needs.repository-hygiene-keyed.result }}
+        run: test "$KEYED_RESULT" = success

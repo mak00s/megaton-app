@@ -1110,28 +1110,50 @@ commit/tag messages or public documentation. A public rollout record describes
 roles and contracts, not customer names.
 
 ```bash
-# Once per fresh checkout; refuses to overwrite existing custom hooks/config.
+# Run from a trusted checkout once per clone. Preserves custom hooks/config.
 python3 tools/install_git_hooks.py
+
+# Run the reviewed checker against the current working tree.
+hygiene_check() (
+    cd "$(git rev-parse --show-toplevel)" || exit 1
+    export GIT_NO_REPLACE_OBJECTS=1
+    checker=$(git show refs/remotes/origin/main:tools/check_repository_hygiene.py) || exit 1
+    printf '%s\n' "$checker" | "${REPOSITORY_HYGIENE_PYTHON:-python3}" -I - "$@"
+)
+
 # Before git add/commit: tracked plus nonignored untracked files.
-python3 tools/check_repository_hygiene.py
+hygiene_check
 # Exact index blobs, including staged additions with sanitized working copies.
-python3 tools/check_repository_hygiene.py --staged
-# Before publishing: all reachable committed history/metadata as well as files.
-python3 tools/check_repository_hygiene.py --history
+hygiene_check --staged
+# Review history and metadata locally with the tracked version.
+hygiene_check --history
 ```
 
 The installed pre-commit hook checks the actual index, not working copies.
-Pre-push checks full history, including removed file versions, authors, messages
-and annotated tags, before Git transmits commits. A full clone and the correct
-local hygiene key are required. Never use `--allow-missing-key` or `--no-verify`
-for this repository's publication. `REPOSITORY_HYGIENE_PYTHON` may select a local
-Python interpreter; the checker itself uses only the standard library.
+It uses the local `origin/main` without fetching and provides early feedback.
+Pre-push is the publication gate. It fetches `main` from `origin`, prints the
+fetched SHA and runs the checker from that commit. A failed fetch or a missing
+checker stops the push. It scans full history, including removed file versions,
+authors, messages and annotated tags. A PR changing the checker still runs the
+published `main` version before push. Both hooks require the correct local key
+and pre-push requires a full clone. Never use `--allow-missing-key` or
+`--no-verify` for publication. Set `REPOSITORY_HYGIENE_PYTHON` to select a local
+Python interpreter. The checker uses only the standard library.
 
 The installer preserves custom hook setups; integrate the checks manually if it
 refuses. `core.hooksPath=.githooks` is local config and must be installed in each
-fresh clone. Hooks are a local defense, not an access control: retain CI checks.
+fresh clone. The hook files themselves are loaded from the working tree. Review
+changes to them before running Git operations with access to the local key.
 If history fails, stop before pushing; sanitizing the working copy does not fix
 already committed private content. Findings redact matched values/private paths.
+
+The Tests workflow scans for secret patterns without a key. The keyed workflow
+uses the event's main SHA and the key from the `repository-hygiene`
+environment. Its scan reports the outcome and the two SHAs. Use the default
+output of the local checker to see finding details. Use **Keyed repository
+hygiene result** as the required check after verifying it on GitHub. The
+key-free tag job checks whether a tag points into `main` history.
+See the [owner rollout procedure](hygiene-keyed-rollout.md).
 
 ## Query Completeness
 

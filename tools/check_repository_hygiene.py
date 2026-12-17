@@ -4,7 +4,7 @@ Default mode checks tracked and nonignored untracked files. ``--staged`` checks
 the actual index blobs, not their working copies. ``--history`` also
 checks every commit reachable from any ref: file versions, paths, commit
 messages, author/committer identities and annotated tag messages. Findings
-never print the matched identifier, only where it was found.
+show their location by default. Use ``--summary-only`` for the outcome only.
 
 The denylist is stored as HMAC-SHA256 values under a private key, because a
 plain hash of a short word is recovered by brute force in well under a second.
@@ -22,6 +22,7 @@ import hmac
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -136,8 +137,12 @@ def _has_forbidden(text: str) -> bool:
     return any(_is_forbidden(token) for token in TOKEN_RE.findall(text))
 
 
+def _git_output(*args: str) -> bytes:
+    return subprocess.check_output(["git", *args], stderr=subprocess.PIPE)
+
+
 def _git(*args: str) -> str:
-    return subprocess.check_output(["git", *args]).decode("utf-8", errors="replace")
+    return _git_output(*args).decode("utf-8", errors="replace")
 
 
 def _check_text(path: str, text: str) -> list[str]:
@@ -157,10 +162,10 @@ def _check_text(path: str, text: str) -> list[str]:
 
 def check_tracked_files(*, include_untracked: bool = False) -> list[str]:
     findings: list[str] = []
-    args = ["git", "ls-files", "--cached", "-z"]
+    args = ["ls-files", "--cached", "-z"]
     if include_untracked:
         args.extend(["--others", "--exclude-standard"])
-    for value in dict.fromkeys(subprocess.check_output(args).split(b"\0")):
+    for value in dict.fromkeys(_git_output(*args).split(b"\0")):
         if not value:
             continue
         path = Path(value.decode())
@@ -176,7 +181,7 @@ def check_tracked_files(*, include_untracked: bool = False) -> list[str]:
 def check_index() -> list[str]:
     """Inspect every index entry, including staged additions hidden by clean copies."""
     findings = []
-    for entry in subprocess.check_output(["git", "ls-files", "--stage", "-z"]).split(b"\0"):
+    for entry in _git_output("ls-files", "--stage", "-z").split(b"\0"):
         if not entry:
             continue
         metadata, raw_path = entry.split(b"\t", 1)
@@ -187,7 +192,7 @@ def check_index() -> list[str]:
         if mode == "160000":
             findings.extend(_check_text(raw_path.decode(), ""))
             continue
-        blob = subprocess.check_output(["git", "cat-file", "blob", oid])
+        blob = _git_output("cat-file", "blob", oid)
         findings.extend(_check_text(raw_path.decode(), blob.decode("utf-8", errors="replace")))
     return findings
 
@@ -208,13 +213,15 @@ def check_history() -> list[str]:
     for entry in tags.split(marker)[1:]:
         name, tagger, contents = entry.split("\0", 2)
         if _has_forbidden(name) or _has_forbidden(tagger) or _has_forbidden(contents):
-            findings.append(f"tag {name if not _has_forbidden(name) else '<redacted>'}: forbidden identifier in tag")
+            label = "<redacted>" if _has_forbidden(name) else name
+            findings.append(f"tag {label}: forbidden identifier in tag")
 
     commit = ""
     path = ""
     reported: set[tuple[str, str, str]] = set()
     added: dict[tuple[str, str], list[str]] = {}
-    patch = _git("log", "--all", "-p", "--no-color", "--full-history", "-m", f"--format={marker}%H")
+    patch = _git("log", "--all", "-p", "--no-color", "--no-ext-diff", "--no-textconv",
+                 "--full-history", "-m", f"--format={marker}%H")
     # Not splitlines(): it would also break lines on the record marker itself.
     for line in patch.split("\n"):
         if line.startswith(marker):
@@ -232,7 +239,7 @@ def check_history() -> list[str]:
             reported.add((commit, path, "forbidden private identifier in file history"))
         if line.startswith("+"):
             added.setdefault((commit, path), []).append(line[1:])
-    findings.extend(f"{c}: {p}: {kind}" for c, p, kind in sorted(reported))
+    findings.extend(f"{commit}: {path}: {kind}" for commit, path, kind in sorted(reported))
     # Join per commit and file so a multi-line secret is seen whole, without
     # stitching unrelated versions together into a false match.
     for (c, p), lines in sorted(added.items()):
@@ -241,6 +248,55 @@ def check_history() -> list[str]:
             if pattern.search(text):
                 findings.append(f"{c}: {p}: possible {label} in a past file version")
     return findings
+
+
+def _report_incomplete(reason: str, *, summary_only: bool) -> int:
+    if summary_only:
+        print("Repository hygiene check did not complete.")
+    else:
+        print(f"Repository hygiene check failed:\n- {reason}")
+    return 1
+
+
+def _run_checks(args: argparse.Namespace) -> int:
+    global _KEY
+    _TOKEN_CACHE.clear()
+    _KEY = load_key()
+    if _KEY is None:
+        if not args.allow_missing_key:
+            return _report_incomplete(
+                f"denylist key not found; set {KEY_ENV} or {KEY_FILE_ENV}, "
+                "or pass --allow-missing-key to run secret-pattern checks only",
+                summary_only=args.summary_only,
+            )
+        if not args.summary_only:
+            print("Denylist key unavailable: private-identifier checks SKIPPED; secret patterns only")
+    elif not hmac.compare_digest(_token_mac(KEY_CHECK_TEXT), KEY_CHECK_MAC):
+        return _report_incomplete("denylist key does not match this repository's denylist",
+                                  summary_only=args.summary_only)
+    findings = check_index() if args.staged else check_tracked_files(include_untracked=True)
+    if args.history:
+        if _git("rev-parse", "--is-shallow-repository").strip() == "true":
+            return _report_incomplete("--history requires a full clone (fetch-depth: 0)",
+                                      summary_only=args.summary_only)
+        findings.extend(check_history())
+
+    if findings:
+        if args.summary_only:
+            print("Repository hygiene check failed.")
+        else:
+            print("Repository hygiene check failed:")
+            print("\n".join(f"- {finding}" for finding in findings))
+        return 1
+    if args.summary_only:
+        print("Repository hygiene check passed.")
+        return 0
+    scope = "index" if args.staged else "working tree (tracked and nonignored untracked files)"
+    if args.history:
+        scope += " and full history"
+    coverage = "identifiers and secrets" if _KEY is not None else "secrets only"
+    print(f"Repository hygiene check passed ({scope}; {coverage})")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -256,40 +312,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="run only the secret-pattern checks when the denylist key is unavailable",
     )
+    parser.add_argument(
+        "--summary-only",
+        action="store_true",
+        help="report only the scan outcome",
+    )
     args = parser.parse_args(argv)
-
-    global _KEY
-    _TOKEN_CACHE.clear()
-    _KEY = load_key()
-    if _KEY is None:
-        if not args.allow_missing_key:
-            print(
-                "Repository hygiene check failed:\n"
-                f"- denylist key not found; set {KEY_ENV} or {KEY_FILE_ENV}, "
-                "or pass --allow-missing-key to run secret-pattern checks only"
-            )
-            return 1
-        print("Denylist key unavailable: private-identifier checks SKIPPED; secret patterns only")
-    elif not hmac.compare_digest(_token_mac(KEY_CHECK_TEXT), KEY_CHECK_MAC):
-        print("Repository hygiene check failed:\n- denylist key does not match this repository's denylist")
-        return 1
-    findings = check_index() if args.staged else check_tracked_files(include_untracked=True)
-    if args.history:
-        if _git("rev-parse", "--is-shallow-repository").strip() == "true":
-            print("Repository hygiene check failed:\n- --history requires a full clone (fetch-depth: 0)")
-            return 1
-        findings.extend(check_history())
-
-    if findings:
-        print("Repository hygiene check failed:")
-        print("\n".join(f"- {finding}" for finding in findings))
-        return 1
-    scope = "index" if args.staged else "working tree (tracked and nonignored untracked files)"
-    if args.history:
-        scope += " and full history"
-    coverage = "identifiers and secrets" if _KEY is not None else "secrets only"
-    print(f"Repository hygiene check passed ({scope}; {coverage})")
-    return 0
+    try:
+        return _run_checks(args)
+    except (Exception, KeyboardInterrupt) as error:
+        if args.summary_only:
+            return _report_incomplete("", summary_only=True)
+        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+            sys.stderr.write(error.stderr.decode("utf-8", errors="replace"))
+        raise
 
 
 if __name__ == "__main__":

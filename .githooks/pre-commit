@@ -1,4 +1,9 @@
 #!/bin/sh
 set -eu
 cd "$(git rev-parse --show-toplevel)"
-exec "${REPOSITORY_HYGIENE_PYTHON:-python3}" tools/check_repository_hygiene.py --staged
+export GIT_NO_REPLACE_OBJECTS=1
+checker=$(git show refs/remotes/origin/main:tools/check_repository_hygiene.py) || {
+    echo "Repository hygiene check failed: cannot load checker from origin/main." >&2
+    exit 1
+}
+printf '%s\n' "$checker" | "${REPOSITORY_HYGIENE_PYTHON:-python3}" -I - --staged

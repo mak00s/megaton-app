@@ -4,16 +4,12 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   repository-hygiene:
     runs-on: ubuntu-latest
-    env:
-      # Trusted = this repository's own pushes and same-repository pull requests.
-      # Only those can read the denylist key. Fork pull requests, and pushes
-      # inside a fork, get the key-free checks instead of being skipped. Trust
-      # is decided by context, never by whether the secret happens to be set,
-      # so a missing secret here fails the job.
-      HYGIENE_TRUSTED: ${{ github.repository == 'mak00s/megaton-app' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -27,15 +23,27 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version-file: '.python-version'
-      - name: Check for private identifiers and secrets
-        if: env.HYGIENE_TRUSTED == 'true'
+      - name: Check for secrets
         env:
-          REPOSITORY_HYGIENE_KEY: ${{ secrets.REPOSITORY_HYGIENE_KEY }}
-        run: python tools/check_repository_hygiene.py --history
-
-      - name: Check for secrets only (no denylist key in this context)
-        if: env.HYGIENE_TRUSTED != 'true'
+          REPOSITORY_HYGIENE_KEY: ''
+          REPOSITORY_HYGIENE_KEY_FILE: /dev/null
         run: python tools/check_repository_hygiene.py --history --allow-missing-key
+
+  tag-main-ancestry:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main history
+        uses: actions/checkout@v5 # TODO(owner): pin to a commit SHA
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Require tagged commit in main history
+        run: |
+          tag_commit=$(git rev-parse --verify "${GITHUB_SHA}^{commit}")
+          git merge-base --is-ancestor "$tag_commit" refs/remotes/origin/main
 
   packaging:
     runs-on: ubuntu-latest

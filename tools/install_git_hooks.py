@@ -1,4 +1,4 @@
-"""Install fail-closed local hygiene hooks without replacing custom hooks."""
+"""Install local hygiene hooks that use the published main checker."""
 from __future__ import annotations
 
 import subprocess
@@ -24,7 +24,9 @@ def install() -> None:
         path = root / ".githooks" / name
         path.chmod(path.stat().st_mode | 0o111)
     subprocess.run(["git", "config", "--local", "core.hooksPath", ".githooks"], check=True)
-    print("Installed pre-commit (index) and pre-push (full history) hygiene gates. A valid local key is required.")
+    print("Installed pre-commit (index) and pre-push (full history) hygiene gates.")
+    print("Pre-commit uses origin/main. Pre-push fetches main from origin.")
+    print("A valid local hygiene key is required.")
 
 
 if __name__ == "__main__":
