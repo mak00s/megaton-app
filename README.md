@@ -60,6 +60,12 @@ checker from `origin` before publication. See
 [publication safety](docs/USAGE.md#publication-safety-checks) and the
 [owner procedure for keyed CI](docs/hygiene-keyed-rollout.md).
 
+Changes reach `main` only through a pull request. Work on a branch, run the
+tests, let the hygiene hooks pass before pushing, and keep additions to
+`megaton_lib` generic: client-specific rules and identifiers belong in the
+repository that uses the library. Releases and version pins in consumers are
+separate steps.
+
 The distribution is currently named `megaton-app`, but it installs only the
 reusable `megaton_lib` package. The `scripts/` and `app/` directories are
 checkout-local entrypoints, not installed packages or console commands. See
