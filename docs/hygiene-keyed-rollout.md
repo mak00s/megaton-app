@@ -65,13 +65,19 @@ On both development machines, check each clone used to publish this repo.
    this deletion, any branch workflow can still request the old key, so do it
    before merging. Real keyed CI is down from this point through production
    verification. Keep the local keyed hooks and the key-free CI checks active.
-   Workflow definitions that predate the rollout expect the key and their
-   hygiene job fails until they include the new `main`; merge step 3 promptly.
+   Workflow definitions that predate the rollout expect the key on pushes
+   and same-repository PRs, and their hygiene job fails there until they
+   include the new `main`. Before deleting, confirm that the rollout PR's own
+   checks satisfy the existing merge conditions, then merge step 3 promptly.
 3. Merge the reviewed workflows to `main` with `HYGIENE_TRUSTED_ACTORS` unset.
    A PR targeting `main` uses the base definition for `pull_request_target`.
    The new job retrieves its checker from the event's main SHA. The updated
    pre-push hook passes `--history-oid` only when the checker fetched from
-   `main` supports it, so the rollout branch can be published with it.
+   `main` supports it, so the rollout branch can be published with it. While
+  `main` still serves the older checker, push only commits that a named
+  local ref points to, because that checker scans refs and cannot be given
+  a bare outgoing commit. Run the unreachable-commit check from the
+  prerequisites after the new checker is on `main`.
 4. Create the `repository-hygiene` environment. Choose selected deployment
    branches and tags and add one exact branch rule for `main`. Leave tag
    rules and required reviewers empty. Set `HYGIENE_TRUSTED_ACTORS` to a JSON
@@ -116,17 +122,27 @@ same-repository PR route if that requirement blocks their merges.
 
 ## Activate the new key after the dummy trials pass
 
-6. Generate a new key under owner control. Prepare the matching key-check
-   and denylist MACs from the authorized private source and review a PR
-   that restores the production workflow and updates those MACs. Keep key
-   material and input identifiers out of Git and logs. Place the new CI
-   key only in the environment under `REPOSITORY_HYGIENE_KEY` and merge the
-   reviewed MAC update. Before placing the new key, remove the synthetic
-   checker, workflow wiring and dummy secret, close trial PRs, delete trial
-   branches and tags, and confirm each removal. Update the authorized local key files on both machines
-   in coordination with the published checker change. Confirm a real-key
-   `main` run and a clean same-repository PR run for the expected SHAs
-   before resuming publication. The repository secret stays absent.
+6. Switch to a new key in separate, recorded sub-steps.
+   1. Remove the synthetic checker, the trial workflow wiring and the dummy
+      secret, close trial PRs, delete trial branches and tags, and confirm
+      each removal. `main` now holds the production workflow and the checker
+      with the old MACs. Confirm again that the `main` protection and the
+      environment restriction are effective.
+   2. Generate a new key under owner control and place it only in the
+      environment under `REPOSITORY_HYGIENE_KEY`. Keep key material and
+      input identifiers out of Git and logs. The repository secret stays
+      absent.
+   3. Prepare the matching key-check and denylist MACs from the authorized
+      private source and open the reviewed MAC update PR. Its keyed run uses
+      the checker on `main`, which still has the old MACs, with the new key.
+      It must reach the scan step and fail. Record that run as the mismatch
+      evidence. The key-free checks decide this merge.
+   4. Merge the MAC update. The keyed run for that `main` push must succeed.
+      Compare the merged MACs with the reviewed generated output so that a
+      missed denylist entry is noticed.
+   5. Update the local key files on both machines in coordination with the
+      published checker, then confirm a clean same-repository PR run for the
+      expected SHA before resuming publication.
 
 Key and denylist versions during step 6:
 
@@ -134,16 +150,21 @@ Key and denylist versions during step 6:
   real key. This is a condition for step 6, not only a prerequisite.
 - The checker carries a key-check MAC of a fixed, non-sensitive test value.
   A key that does not match the checker's MACs makes the scan fail, so a
-  mismatched key and denylist must never report success. Verify this once
-  with the new key and the old checker (expected failure), and once with the
-  new key and the new checker (expected success), on each machine and in CI.
+  mismatched key and denylist must never report success. In CI, sub-steps
+  6.3 and 6.4 give the expected failure and the expected success. On each
+  machine, run the published checker once before and once after its key
+  file is updated and record the same pair of outcomes.
 - From placing the new key until the MAC update is merged and both machines
   are updated, treat the keyed scan as "not established". Resume only after
   CI and both machines are confirmed to use the same key and the same
-  published checker (record the `main` SHA each one used).
-- Record, when the old secret is deleted: the period keyed CI was down, how
-  merges were decided during it, and that history already published cannot
-  be withdrawn.
+  published checker (record the `main` SHA each one used). One key is shared
+  because the checker embeds a single MAC set, and any key that matches a
+  published MAC set is enough to test guesses against the denylist. Separate
+  keys per place would publish more MAC sets without protecting the list. The
+  local copies therefore remain the residual risk described at the top.
+- Record the start of the keyed CI outage when the old secret is deleted.
+  When production is verified, add the end of the outage and how merges
+  were decided during it. History already published cannot be withdrawn.
 
 Local test results cover the checker and the workflow wiring only. CI
 isolation and required-check behavior are established by the trials above.
@@ -151,7 +172,7 @@ isolation and required-check behavior are established by the trials above.
 | Stage | Keyed CI | Location of the real CI key | Local coverage |
 | --- | --- | --- | --- |
 | Before step 2 | Old runs can use the repository key from any branch. | Old repository secret. | Existing local checker and key. |
-| Step 2 through step 6 | Real keyed CI is unavailable. Only synthetic scans run during dummy trials. | Absent from GitHub after deletion. At activation the new key is installed in the environment only. | Local keyed checks continue with the existing key and matching checker. Pause publication when switching both clones to the new key and checker. |
+| Step 2 until production is verified in step 6 | Real keyed CI is unavailable. Only synthetic scans run during dummy trials. | Absent from GitHub after deletion. At activation the new key is installed in the environment only. | Local keyed checks continue with the existing key and matching checker. Pause publication when switching both clones to the new key and checker. |
 | Production verified | Eligible `main` and PR runs use the new environment key. | Environment only. | Both clones use the new key and published checker. |
 
 The tag ancestry job runs after publication. It checks reachability from
