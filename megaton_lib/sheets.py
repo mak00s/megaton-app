@@ -185,8 +185,7 @@ def replace_sheet_by_group_keys(
 
     if existing.empty:
         out = incoming.copy()
-        if len(out):
-            mg.save.to.sheet(df=out, sheet_name=sheet_name)
+        mg.save.to.sheet(df=out, sheet_name=sheet_name)
         return out
 
     for col in columns:
@@ -367,7 +366,7 @@ def save_sheet_from_template(
         skip_if_empty: when True and df is empty, skip write/duplication.
 
     Returns:
-        True if the worksheet was created, duplicated, or saved. False if skipped.
+        True if we attempted to write, False if skipped.
     """
     if df is None or not isinstance(df, pd.DataFrame):
         raise TypeError("df must be a pandas DataFrame")
@@ -382,9 +381,6 @@ def save_sheet_from_template(
     sheets = list(mg.gs.sheets)
     if not sheets:
         raise ValueError("No worksheets found in the opened spreadsheet.")
-
-    if sheet_name in sheets and len(df) == 0:
-        return False
 
     if sheet_name not in sheets:
         if not create_if_missing:

@@ -362,12 +362,6 @@ class ExecutionTracker:
             return True
         return False
 
-    def _skip_if_no_rows(self, gs_url: str, sheet_name: str, df: pd.DataFrame) -> bool:
-        if isinstance(df, pd.DataFrame) and len(df) == 0:
-            self.record_sheet_event(gs_url, sheet_name, "skipped_write", note="empty_dataframe")
-            return True
-        return False
-
     def save_sheet(
         self,
         mg,
@@ -379,9 +373,12 @@ class ExecutionTracker:
         note: str = "",
         start_row: int | None = None,
     ) -> bool:
+        """Save a table and record its data write in the run summary.
+
+        The return value does not indicate whether data was written.
+        The summary entry's mode distinguishes an overwrite from a skipped data write.
+        """
         if self._skip_if_disabled(gs_url, sheet_name):
-            return False
-        if self._skip_if_no_rows(gs_url, sheet_name, df):
             return False
         saved = save_sheet_table(
             mg,
@@ -391,7 +388,9 @@ class ExecutionTracker:
             sort_by=sort_by,
             start_row=start_row,
         )
-        if saved:
+        if saved and len(df) == 0:
+            self.record_sheet_event(gs_url, sheet_name, "skipped_write", note="empty_dataframe")
+        elif saved:
             self.record_sheet_event(
                 gs_url,
                 sheet_name,
@@ -486,8 +485,6 @@ class ExecutionTracker:
     ) -> bool:
         if self._skip_if_disabled(gs_url, sheet_name):
             return False
-        if self._skip_if_no_rows(gs_url, sheet_name, df):
-            return False
         if not mg.open.sheet(gs_url):
             raise RuntimeError(f"Could not open sheet URL: {gs_url}")
         mg.append.to.sheet(sheet_name=sheet_name)
@@ -527,16 +524,13 @@ class ExecutionTracker:
             **kwargs,
         )
         if saved:
-            default_note = f"start_row={start_row}" if len(df) else "worksheet_created empty_dataframe"
             self.record_sheet_event(
                 gs_url,
                 sheet_name,
                 "template_save",
-                df=df if len(df) else None,
-                note=note or default_note,
+                df=df,
+                note=note or f"start_row={start_row}",
             )
-        else:
-            self._skip_if_no_rows(gs_url, sheet_name, df)
         return saved
 
     def replace_sheet_groups(
@@ -562,8 +556,6 @@ class ExecutionTracker:
             sort_by=sort_by,
             columns=columns,
         )
-        if self._skip_if_no_rows(gs_url, sheet_name, out):
-            return out
         self.record_sheet_event(
             gs_url,
             sheet_name,

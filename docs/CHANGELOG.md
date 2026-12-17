@@ -4,8 +4,8 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
-- Record zero-row report saves as skipped writes and preserve existing worksheet values.
-  This applies to overwrites from a specified start row as well.
+- Record zero-row report `save_sheet` calls as `skipped_write` with note
+  `empty_dataframe` and `rows: null`. The megaton call and return value stay the same.
 
 - Extend reviewed Docs replacements to existing table cells and list paragraphs.
   Add guarded deletion of body tables, standalone image paragraphs and blank

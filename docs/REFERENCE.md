@@ -423,8 +423,8 @@ Failure:
 | `tracker.append_sheet(mg, gs_url=, sheet_name=, df=)` | 追記 |
 
 全メソッドは `write_enabled=False` 時にスキップし、run summary に `mode="skipped_write"` として記録する。
-0 行の表を `save_sheet`（`start_row` 指定時を含む）や `append_sheet` に渡すと、保存を呼ばずに `False` を返す。
-実行概要には `mode="skipped_write"`、`note="empty_dataframe"`、`rows=null` を記録し、既存のセル値はそのまま残る。
+0 行の表を `save_sheet`（`start_row` 指定時を含む）に渡すと、従来どおり megaton の保存を呼び、正常終了時は `True` を返す。実行概要には `mode="skipped_write"`、`note="empty_dataframe"`、`rows=null` を記録する。
+実行概要の `entries` を読む側は、`skipped_write` を書き込み件数や行数の集計から除外する。
 
 読み取りは `tracker.read_sheet_df(mg, gs_url, sheet_name, *, strict=False)`。`strict=True` の場合は読み取りエラーをそのまま送出し、`False`（既定）の場合は警告を出して空 DataFrame を返す。累積シートで既存データを失いたくない処理では `strict=True` を使う。
 
