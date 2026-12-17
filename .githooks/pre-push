@@ -32,4 +32,15 @@ case "$checker" in
     *--history-oid*) ;;
     *) set -- --history ;;
 esac
+# Read only the fixed selector and validate the key path before running the checker.
+expected_set=$(env -u REPOSITORY_HYGIENE_KEY "${REPOSITORY_HYGIENE_PYTHON:-python3}" -I .githooks/hygiene-settings.py)
+case "$checker" in
+    *--expect-set*--allow-retiring-set*)
+        if [ -n "$expected_set" ]; then
+            set -- "$@" --expect-set "$expected_set"
+        else
+            set -- "$@" --allow-retiring-set
+        fi
+        ;;
+esac
 printf '%s\n' "$checker" | "${REPOSITORY_HYGIENE_PYTHON:-python3}" -I - "$@"
