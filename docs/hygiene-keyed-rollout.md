@@ -130,17 +130,29 @@ Record the run URL and job conclusions, the push SHA, and the reported
 trusted and scanned SHAs when available. For blocked jobs, record the
 deployment rule outcome. Record explicitly when a run or a SHA is absent.
 
-Classify every keyed run as exactly one of four states, with the log line
-or run annotation that shows it:
+Classify every keyed run as exactly one of five states:
 
 - not run: no run exists, the run failed at startup, or the keyed job was
   skipped or blocked. Record GitHub's stated reason.
 - missing key: the scan step ran with an empty key and failed.
+- incomplete scan: the scan step ran with a nonempty key that matched no
+  set or not the expected set, or the checker stopped on an error.
 - detection failure: the scan step ran with a matching key and reported
   a finding.
 - scan success: the scan step ran with a matching key and passed.
 
-Only the last state is a verified scan. The main-only trigger and the
+Only the last state is a verified scan.
+
+CI prints the same summary line for a missing key, an incomplete scan and
+a detection failure, so the CI log by itself separates only "not run",
+"failed" and "passed". Classify a failed run with evidence from outside
+the log: whether the environment secret exists and when it was last
+updated, and a local keyed scan of the same push SHA with the reviewed
+`main` checker and a development key, whose default output names the
+selected set and the kind of finding. Keep that output private. Until
+the local scan passes, treat a failed run as a possible detection.
+
+The main-only trigger and the
 environment's own branch restriction are separate controls. The non-main
 trial below verifies the environment restriction by itself.
 
@@ -446,7 +458,7 @@ not as a broken build.
 - Who checks: the session or person responsible for this repository's
   hygiene checks, on every failed or missing keyed run after a merge.
 - First actions, in order: stop further pushes and merges to this
-  repository; classify the run using the four states above; if it is a
+  repository; classify the run using the five states above; if it is a
   detection failure outside a recorded trial window, find the commit and
   the kind of finding with a local keyed scan, without copying the finding
   into any public text; then hand the facts and the decision on the
