@@ -256,6 +256,13 @@ SHAs and compare them with the events. CI requires `ci` and rejects the
 
 ### 7.4 Switch one development machine at a time
 
+On the machine that will record the legacy rejection in 7.5, first move
+the old key file to a protected path on the same machine (owner-only
+permissions, outside any working tree) instead of overwriting it. Section
+7.5 points `REPOSITORY_HYGIENE_KEY_FILE` at that path for the check before
+and after the merge, and the file is deleted there. On other machines the
+old key file is replaced.
+
 Install only that machine's key file and write its assigned set on one
 line in `~/.config/megaton-app/repository-hygiene.set`. This selector
 location stays fixed when the key path is overridden. Run publication
