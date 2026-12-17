@@ -162,7 +162,7 @@ trial below verifies the environment restriction by itself.
 | Clean control | With the synthetic `ci` set on `main` and the matching dummy key in the environment, both jobs succeed on an approved `main` update. Both reported SHAs match the push SHA. |
 | Non-main environment access | On a trial branch, add a probe workflow targeting the environment on branch and tag pushes. Use a trial tag pointing to the branch commit containing the probe. The probe logs only whether the dummy secret is present. For each push, record whether GitHub blocks the job or gives it an empty secret. A present value fails the trial. The key-free ancestry job should reject the tag if its commit is outside `main` history. Delete the trial branch and tag and confirm their removal before the HMAC trial. |
 | Failure, cancellation or no run | The result job succeeds only for a successful keyed job. Use the missing-key run as the failed-scan record. For cancellation, cancel the keyed job on a run started by a separate harmless PR merge, and record whether GitHub cancels the result job or runs it and reports failure. If the workflow does not run, there is no successful result. |
-| Synthetic HMAC identifier | Merge a harmless change containing an invented identifier from the synthetic `ci` set via an approved PR. On the resulting `main` push, both jobs fail, and both reported SHAs match the push SHA. Keep all checker changes out of this trial. |
+| Synthetic HMAC identifier | Merge a harmless change containing an invented identifier from the synthetic `ci` set via an approved PR. On the resulting `main` push, both jobs fail, and both reported SHAs match the push SHA. Keep all checker changes out of this trial. The person who merged reports the failed run to the owner; record how and when the owner received it. |
 
 The HMAC trial's identifier stays in `main` history, so keyed scans
 continue to fail while the synthetic `ci` set is active, even if a later
@@ -453,10 +453,21 @@ Keyed CI detects after publication. A detection failure on `main` means
 the content is already public, so it is handled as a possible disclosure,
 not as a broken build.
 
-- Who is notified: the repository owner, by GitHub's notification for the
-  failed workflow run on `main`.
-- Who checks: the session or person responsible for this repository's
-  hygiene checks, on every failed or missing keyed run after a merge.
+- How the owner learns of it: do not rely on GitHub's workflow failure
+  notification. It is opt-in and goes only to the user who triggered the
+  run, so it can miss the owner. Until an owner-directed alert exists,
+  the documented monitor is the merge procedure itself: whoever merges
+  into `main` waits for the keyed run on that push, records its state,
+  and reports any state other than scan success to the owner directly
+  and at once. No further merge starts until that state is recorded.
+- Who checks: the person or session that performed the merge. A merge
+  whose keyed run was not checked counts as unverified.
+- Production cutover is complete only after this monitor has been
+  exercised: in the rehearsal, the HMAC detection trial must end with
+  the owner actually receiving the report. Record how and when it
+  arrived. An automated alert that opens an issue for the owner on a
+  failed keyed run is a planned follow-up; when added, it must be tested
+  the same way before the manual check is relaxed.
 - First actions, in order: stop further pushes and merges to this
   repository; classify the run using the five states above; if it is a
   detection failure outside a recorded trial window, find the commit and
