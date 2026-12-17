@@ -2520,8 +2520,9 @@ The `megaton_lib.audit.providers.tag_config` provider exposes these operations:
 
 - `apply_extension_settings(config, extension_id, settings, expected_settings=...)`
   plans a settings-only save on an enabled extension head in the configured
-  property. It compares the serialized settings exactly before and after the
-  PATCH and verifies that the revision number does not advance. An optional
+  property. It compares parsed JSON before and after the PATCH, preserving
+  exact string values inside JSON and allowing the server to reserialize the
+  document. The save may advance the latest revision. An optional
   `record(stage, details)` callback receives a sanitized
   `extension_patch_response` before the GET verification.
 - `revise_library_extensions(config, library_id, origin_extension_ids)`
@@ -2533,6 +2534,10 @@ The `megaton_lib.audit.providers.tag_config` provider exposes these operations:
   The latter verifies the settings save before the library revision, checks
   the fixed revision and exact membership changes, optionally detaches a rule
   by its origin ID, and builds and verifies the result.
+- `plan_saved_extension_library_update` checks a saved head and its latest
+  fixed copy against the expected JSON. It returns a read-only plan for
+  attaching the fixed revision by ID or revising from the head in the library,
+  followed by the optional rule detach and build.
 
 The mutation functions default to `dry_run=True`. Plans contain full settings
 and belong in protected local storage. A rollout consists of separate requests.

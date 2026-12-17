@@ -42,6 +42,7 @@ from .extension_workflow import (
     apply_extension_settings,
     apply_extension_library_update,
     plan_extension_library_update,
+    plan_saved_extension_library_update,
     read_extension_library_state,
 )
 from .gtm import export_container, fetch_gtm_mapping, parse_regex_table_variable, sync_container
@@ -71,6 +72,7 @@ __all__ = [
     "apply_extension_settings",
     "apply_extension_library_update",
     "plan_extension_library_update",
+    "plan_saved_extension_library_update",
     "read_extension_library_state",
     "revise_library_extensions",
     "adobe_tags_output_root",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from decimal import Decimal
 
 from . import adobe_tags as api
 from .build_workflow import wait_for_build_completion
@@ -61,6 +62,44 @@ def _operation(method, path, body):
     return {"method": method, "path": path, "body": body}
 
 
+def _unique_settings_keys(pairs):
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError("Duplicate keys in extension settings")
+    return values
+
+
+def _invalid_number(value):
+    raise ValueError("Non-JSON number in extension settings")
+
+
+def _settings_object(value):
+    if not isinstance(value, str):
+        raise ValueError("Extension settings must be a serialized JSON object")
+    parsed = json.loads(value, object_pairs_hook=_unique_settings_keys, parse_int=Decimal,
+                        parse_float=Decimal, parse_constant=_invalid_number)
+    if not isinstance(parsed, dict):
+        raise ValueError("Extension settings must be a serialized JSON object")
+    return parsed
+
+
+def _equal_json(left, right):
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_equal_json(value, right[key]) for key, value in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_equal_json(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def _settings_match(left, right):
+    try:
+        return _equal_json(_settings_object(left), _settings_object(right))
+    except ValueError:
+        return False
+
+
 def _settings_operation(extension_id, settings):
     return _operation("PATCH", f"/extensions/{extension_id}", {"data": {
         "id": extension_id, "type": "extensions", "attributes": {"settings": settings},
@@ -95,19 +134,20 @@ def _revision_response_summary(response, *, before, requested_settings):
             ),
         },
         "settings_returned_as_text": isinstance(settings, str),
-        "settings_match_request": isinstance(settings, str) and settings == requested_settings,
-        "settings_match_preflight": isinstance(settings, str) and settings == before["attributes"]["settings"],
+        "settings_match_request": _settings_match(settings, requested_settings),
+        "settings_text_matches_request": settings == requested_settings,
+        "settings_match_preflight": _settings_match(settings, before["attributes"]["settings"]),
+        "settings_text_matches_preflight": settings == before["attributes"]["settings"],
     }
 
 
 def apply_extension_settings(config, extension_id, settings, *, expected_settings, dry_run=True, record=None):
-    """Save settings on an extension head and verify that its revision has not advanced."""
-    if not isinstance(settings, str) or not isinstance(json.loads(settings), dict):
-        raise ValueError("Extension settings must be a serialized JSON object")
+    """Save settings on an extension head and verify their JSON values and the extension identity."""
+    _settings_object(settings)
     before = _head(config, extension_id)
     attributes = before["attributes"]
-    _require(attributes["settings"] == expected_settings, "Extension settings differ from the expected text")
-    _require(settings != expected_settings, "Extension settings are unchanged")
+    _require(_settings_match(attributes["settings"], expected_settings), "Extension settings differ from the expected values")
+    _require(not _settings_match(settings, expected_settings), "Extension settings are unchanged")
     operation = _settings_operation(extension_id, settings)
     result = {"operation": operation, "applied": False}
     if dry_run:
@@ -122,13 +162,14 @@ def apply_extension_settings(config, extension_id, settings, *, expected_setting
         record("extension_patch_response", {"stage": stage, **summary})
     saved = _head(config, extension_id)
     current = saved["attributes"]
-    _require(saved["meta"]["latest_revision_number"] == before["meta"]["latest_revision_number"]
+    _require(saved["meta"]["latest_revision_number"] >= before["meta"]["latest_revision_number"]
              and current["version"] == attributes["version"]
              and current.get("delegate_descriptor_id") == attributes.get("delegate_descriptor_id")
              and _relationship_id(saved, "extension_package") == _relationship_id(before, "extension_package"),
              "Extension identity or revision changed during settings save")
-    _require(current["settings"] == settings, "Extension settings save readback differs from the requested text")
+    _require(_settings_match(current["settings"], settings), "Extension settings save readback differs from the requested values")
     result["applied"] = True
+    result["latest_revision_number"] = saved["meta"]["latest_revision_number"]
     return result
 
 
@@ -158,13 +199,17 @@ def read_extension_library_state(config, library_id, extension_id):
 
 def plan_extension_library_update(config, *, extension_id, before, settings, rule_id=None):
     """Plan a settings save, library revision, optional rule detach and build."""
-    if not isinstance(settings, str) or not isinstance(json.loads(settings), dict):
-        raise ValueError("Extension settings must be a serialized JSON object")
-    _require(settings != before["head"], "Extension settings are unchanged")
+    _settings_object(settings)
+    _require(not _settings_match(settings, before["head"]), "Extension settings are unchanged")
     library_id = before["library_id"]
     _require_no_other_revision(config, extension_id, before["extensions"])
     operations = [_settings_operation(extension_id, settings),
                   api.revise_library_extensions(config, library_id, [extension_id])["operation"]]
+    return _library_plan(config, extension_id=extension_id, before=before, rule_id=rule_id, operations=operations)
+
+
+def _library_plan(config, *, extension_id, before, rule_id, operations):
+    library_id = before["library_id"]
     if rule_id is not None:
         matches = [item for item in before["rules"] if item["origin_id"] == rule_id]
         _require(len(matches) == 1, "Expected exactly one attached revision of the rule")
@@ -176,8 +221,44 @@ def plan_extension_library_update(config, *, extension_id, before, settings, rul
             "rule_id": rule_id, "operations": operations}
 
 
+def plan_saved_extension_library_update(
+    config, *, library_id, extension_id, expected_settings, saved_revision_id, strategy, rule_id=None,
+):
+    """Read and verify saved settings and a fixed revision, and plan the remaining operations."""
+    if strategy not in {"attach", "revise"}:
+        raise ValueError("Expected attach or revise strategy")
+    _settings_object(expected_settings)
+    before = read_extension_library_state(config, library_id, extension_id)
+    _require(_settings_match(before["head"], expected_settings), "Head settings differ from the expected values")
+    _require_no_other_revision(config, extension_id, before["extensions"])
+    fixed = _get(config, f"/extensions/{saved_revision_id}")
+    attributes = fixed["attributes"]
+    origin = _relationship_id(fixed, "origin")
+    revision = attributes["revision_number"]
+    _require(fixed["id"] == saved_revision_id and saved_revision_id != extension_id and origin == extension_id
+             and revision > 0 and revision == before["latest"] and not attributes.get("deleted_at")
+             and _relationship_id(fixed, "property") == config.property_id
+             and _relationship_id(fixed, "extension_package") == before["package"]
+             and _settings_match(attributes["settings"], expected_settings),
+             "Fixed extension revision differs from the expected origin, package, revision or settings")
+    if strategy == "attach":
+        operation = _operation("POST", f"/libraries/{library_id}/relationships/extensions",
+                               {"data": [{"id": saved_revision_id, "type": "extensions"}]})
+        expected_revision = revision
+    else:
+        operation = api.revise_library_extensions(config, library_id, [extension_id])["operation"]
+        expected_revision = revision + 1
+    plan = _library_plan(config, extension_id=extension_id, before=before, rule_id=rule_id, operations=[operation])
+    return {**plan, "strategy": strategy, "expected_library_revision_number": expected_revision,
+            "verified_saved_revision": {
+                "id": saved_revision_id, "revision_number": revision, "origin_id": origin,
+                "created_at": attributes.get("created_at"), "updated_at": attributes.get("updated_at"),
+            }}
+
+
 def apply_extension_library_update(config, plan, *, record, dry_run=True):
     """Verify a reviewed rollout and optionally run it. Stop on the first mismatch."""
+    _require("strategy" not in plan, "Plans for saved extension revisions are read-only")
     before = plan["before"]
     library_id = before["library_id"]
     extension_id = plan["extension_id"]
@@ -196,24 +277,26 @@ def apply_extension_library_update(config, plan, *, record, dry_run=True):
     def unchanged(actual, expected, keys):
         return all(actual[key] == expected[key] for key in keys)
 
-    apply_extension_settings(
+    save_result = apply_extension_settings(
         config, extension_id, settings, expected_settings=before["head"], dry_run=False, record=record,
     )
     saved = read_state()
     identity_keys = ("extension_name", "version", "package", "delegate_descriptor_id")
     library_keys = ("library_name", "environment_id", "library_updated_at", "rules", "data_elements", "extensions")
-    _require(unchanged(saved, before, (*library_keys, *identity_keys, "latest")) and saved["head"] == settings,
+    _require(unchanged(saved, before, (*library_keys, *identity_keys))
+             and saved["latest"] == save_result["latest_revision_number"]
+             and _settings_match(saved["head"], settings),
              "Extension or library changed during settings save")
 
     record("sending", "revise extension in development library")
     revised = api.revise_library_extensions(config, library_id, [extension_id], dry_run=False)
     record("library_extension_revise_response", {"revised_count": revised["revised_count"]})
     attached = read_state()
-    stable = (*identity_keys, "library_name", "environment_id", "data_elements", "head")
+    stable = (*identity_keys, "library_name", "environment_id", "data_elements")
     added = set(attached["extensions"]) - set(before["extensions"])
     _require(len(added) == 1 and all(rid in attached["extensions"] for rid in before["extensions"])
              and attached["rules"] == before["rules"] and unchanged(attached, saved, stable)
-             and attached["latest"] == before["latest"] + 1,
+             and _settings_match(attached["head"], settings) and attached["latest"] == saved["latest"] + 1,
              "Unexpected library or extension state after revising the extension")
     revision_id, = added
     _require(revised["new_extension_ids"].count(revision_id) == 1 and revision_id != extension_id,
@@ -226,7 +309,7 @@ def apply_extension_library_update(config, plan, *, record, dry_run=True):
         stored = _get(config, f"/extensions/{revision_id}")
         _require(stored["id"] == revision_id and _relationship_id(stored, "origin") == extension_id
                  and stored["attributes"]["revision_number"] == attached["latest"]
-                 and stored["attributes"]["settings"] == settings,
+                 and _settings_match(stored["attributes"]["settings"], settings),
                  "Cannot verify the new fixed extension revision")
 
     verify_revision()
@@ -241,7 +324,8 @@ def apply_extension_library_update(config, plan, *, record, dry_run=True):
     def verify():
         state = read_state()
         _require(state["extensions"] == expected_extensions and state["rules"] == expected_rules
-                 and unchanged(state, attached, stable), "Library or head readback differs from the plan")
+                 and unchanged(state, attached, stable) and _settings_match(state["head"], settings),
+                 "Library or head readback differs from the plan")
         verify_revision()
         if rule_id is not None:
             rule = _get(config, f"/rules/{rule_id}")

@@ -72,7 +72,7 @@ def reactor(monkeypatch):
     def revise(config, library_id, origin_ids, *, dry_run=True):
         result = adobe_tags.revise_library_extensions(config, library_id, origin_ids)
         if not dry_run:
-            assert head["attributes"]["settings"] == AFTER
+            assert json.loads(head["attributes"]["settings"]) == json.loads(AFTER)
             members.append(revision)
             head["meta"]["latest_revision_number"] += 1
             result.update(revised_count=1, new_extension_ids=[revision["id"]])
@@ -106,9 +106,9 @@ def test_save_dry_run_preserves_serialized_settings(config, reactor):
     reactor.api._reactor_patch.assert_not_called()
 
 
-def test_save_rejects_format_drift_before_write(config, reactor):
-    with pytest.raises(RuntimeError, match="expected text"):
-        flow.apply_extension_settings(config, "EX1", AFTER, expected_settings=BEFORE + " ", dry_run=False)
+def test_save_rejects_changed_values_before_write(config, reactor):
+    with pytest.raises(RuntimeError, match="expected values"):
+        flow.apply_extension_settings(config, "EX1", AFTER, expected_settings='{"text":"changed"}', dry_run=False)
     reactor.api._reactor_patch.assert_not_called()
 
 
@@ -183,7 +183,7 @@ def test_rollout_stops_before_any_mutation_on_drift(config, reactor):
 def test_rollout_stops_after_mismatched_revision(config, reactor, change):
     plan = get_plan(config)
     if change == "settings":
-        reactor.revision["attributes"]["settings"] = AFTER + " "
+        reactor.revision["attributes"]["settings"] = '{"text":"different"}'
     else:
         reactor.revision["relationships"] = relationship("origin", "EX2")
     with pytest.raises(RuntimeError, match="fixed extension revision"):
@@ -247,6 +247,7 @@ def test_rollout_records_noop_patch_response_before_readback_failure(config, rea
         "updated_at": "2026-01-02T03:04:05.000Z",
         "meta": {"latest_revision_number": 4, "upgrade_extension_package_id": None},
         "settings_returned_as_text": True, "settings_match_request": False, "settings_match_preflight": True,
+        "settings_text_matches_request": False, "settings_text_matches_preflight": True,
     })
     reactor.api._reactor_patch.assert_called_once()
     assert not library_revise_calls(reactor)
@@ -274,15 +275,15 @@ def test_revision_response_summary_omits_raw_settings_and_untyped_metadata(react
     assert BEFORE not in json.dumps(summary) and AFTER not in json.dumps(summary)
 
 
-@pytest.mark.parametrize("unexpected", ["different_settings", "revision_advanced", "not_head", "http_error"])
+@pytest.mark.parametrize("unexpected", ["different_settings", "revision_regressed", "not_head", "http_error"])
 def test_rollout_stops_on_unexpected_settings_save(config, reactor, unexpected):
     plan = get_plan(config)
 
     def failed_save(*args, **kwargs):
         if unexpected == "different_settings":
-            reactor.head["attributes"]["settings"] = AFTER + " "
-        if unexpected == "revision_advanced":
-            reactor.head["meta"]["latest_revision_number"] += 1
+            reactor.head["attributes"]["settings"] = '{"text":"different"}'
+        if unexpected == "revision_regressed":
+            reactor.head["meta"]["latest_revision_number"] -= 1
         if unexpected == "not_head":
             reactor.head["attributes"]["revision_number"] = 1
         if unexpected == "http_error":
@@ -308,3 +309,77 @@ def test_single_attempt_patch_does_not_retry_404(config, monkeypatch):
     request.assert_called_once()
     assert request.call_args.kwargs["allow_redirects"] is False
     retry.assert_not_called()
+
+
+def test_rollout_accepts_normalized_settings_and_revision_advance_during_save(config, reactor):
+    plan = get_plan(config)
+    original_patch = reactor.api._reactor_patch.side_effect
+
+    def normalized_save(*args, **kwargs):
+        original_patch(*args, **kwargs)
+        reactor.head["attributes"]["settings"] = '{"text":"b"}'
+        reactor.head["meta"]["latest_revision_number"] = 5
+        reactor.revision["attributes"]["revision_number"] = 6
+        reactor.revision["attributes"]["settings"] = '{"text":"b"}'
+        return {"data": deepcopy(reactor.head)}
+
+    reactor.api._reactor_patch.side_effect = normalized_save
+    record = Mock()
+    flow.apply_extension_library_update(config, plan, record=record, dry_run=False)
+    assert reactor.head["meta"]["latest_revision_number"] == 6
+    summary = next(args[1] for args, _ in record.call_args_list if args[0] == "extension_patch_response")
+    assert summary["settings_match_request"] and not summary["settings_text_matches_request"]
+    record.assert_any_call("readback", "verified")
+
+
+@pytest.mark.parametrize("different", ['{"a": true}', '{"a": [1, 2]}', '{"a": 2}', '{"a":1,"a":1}', '{"a":NaN}'])
+def test_settings_comparison_rejects_value_changes_or_invalid_json(different):
+    assert flow._settings_match('{"a": 1.0, "b": "\u0061"}', '{"b":"a","a":1}')
+    assert not flow._settings_match('{"a": 1}', different)
+
+
+@pytest.fixture
+def saved_revision(reactor):
+    reactor.head["attributes"]["settings"] = '{"text":"b"}'
+    reactor.head["meta"]["latest_revision_number"] = 5
+    reactor.revision["attributes"]["settings"] = '{"text":"b"}'
+    reactor.revision["relationships"].update(relationship("property", "PR1"),
+                                            **relationship("extension_package", "EP1"))
+    return reactor
+
+
+@pytest.mark.parametrize(("strategy", "revision_number", "target"), [
+    ("attach", 5, {"id": "EX5", "type": "extensions"}),
+    ("revise", 6, {"id": "EX1", "type": "extensions", "meta": {"action": "revise"}}),
+])
+def test_plan_saved_extension_is_read_only(config, saved_revision, strategy, revision_number, target):
+    plan = flow.plan_saved_extension_library_update(
+        config, library_id="LB1", extension_id="EX1", expected_settings=AFTER,
+        saved_revision_id="EX5", strategy=strategy, rule_id="RL1",
+    )
+    assert plan["expected_library_revision_number"] == revision_number
+    assert [op["method"] for op in plan["operations"]] == ["POST", "DELETE", "POST"]
+    assert plan["operations"][0]["body"] == {"data": [target]}
+    assert plan["verified_saved_revision"]["origin_id"] == "EX1"
+    with pytest.raises(RuntimeError, match="read-only"):
+        flow.apply_extension_library_update(config, plan, record=Mock(), dry_run=False)
+    saved_revision.api._reactor_patch.assert_not_called()
+    assert not library_revise_calls(saved_revision)
+
+
+@pytest.mark.parametrize("change", ["origin", "revision", "settings"])
+def test_saved_plan_rejects_drift_in_fixed_revision(config, saved_revision, change):
+    fixed = saved_revision.revision
+    if change == "origin":
+        fixed["relationships"]["origin"] = {"data": {"id": "EX2"}}
+    if change == "revision":
+        fixed["attributes"]["revision_number"] = 4
+    if change == "settings":
+        fixed["attributes"]["settings"] = '{"text":"different"}'
+    with pytest.raises(RuntimeError, match="Fixed extension revision"):
+        flow.plan_saved_extension_library_update(
+            config, library_id="LB1", extension_id="EX1", expected_settings=AFTER,
+            saved_revision_id="EX5", strategy="attach", rule_id="RL1",
+        )
+    saved_revision.api._reactor_patch.assert_not_called()
+    assert not library_revise_calls(saved_revision)
