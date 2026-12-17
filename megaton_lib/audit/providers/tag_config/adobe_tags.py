@@ -817,11 +817,24 @@ def list_library_resources(config: AdobeTagsConfig, library_id: str) -> dict[str
     }
 
 
+def _library_revision_operation(library_id: str, resource_type: str, origin_ids: list[str]) -> dict[str, Any]:
+    return {
+        "method": "POST",
+        "path": f"/libraries/{library_id}/relationships/{resource_type}",
+        "body": {"data": [
+            {"id": rid, "type": resource_type, "meta": {"action": "revise"}}
+            for rid in origin_ids
+        ]},
+    }
+
+
 def _revise_library_resources(
     config: AdobeTagsConfig,
     library_id: str,
     resource_type: str,
     origin_ids: list[str],
+    *,
+    retry_conflict: bool = True,
 ) -> dict[str, Any]:
     """Revise resources of a given type in a library.
 
@@ -840,26 +853,22 @@ def _revise_library_resources(
     if not origin_ids:
         return {"revised_count": 0, "new_ids": []}
 
-    endpoint = f"/libraries/{library_id}/relationships/{resource_type}"
-
-    payload = {
-        "data": [
-            {"id": rid, "type": resource_type, "meta": {"action": "revise"}}
-            for rid in origin_ids
-        ],
-    }
+    operation = _library_revision_operation(library_id, resource_type, origin_ids)
+    endpoint = operation["path"]
+    payload = operation["body"]
 
     headers = _get_auth_headers(config)
     base = config.base_url.rstrip("/")
     url = f"{base}{endpoint}"
-    resp = requests.post(url, headers=headers, json=payload, timeout=30)
+    request_options = {} if retry_conflict else {"allow_redirects": False}
+    resp = requests.post(url, headers=headers, json=payload, timeout=30, **request_options)
 
     if 200 <= resp.status_code < 300:
         body = resp.json() if resp.text.strip() else {}
         new_ids = [item.get("id", "") for item in body.get("data", [])]
         return {"revised_count": len(new_ids), "new_ids": new_ids}
 
-    if resp.status_code != 409:
+    if resp.status_code != 409 or not retry_conflict:
         raise RuntimeError(
             f"Adobe Tags API POST revise ({resource_type}) failed: "
             f"{resp.status_code} {resp.text}",
@@ -930,6 +939,27 @@ def revise_library_data_elements(
     """
     result = _revise_library_resources(config, library_id, "data_elements", origin_de_ids)
     return {"revised_count": result["revised_count"], "new_de_ids": result["new_ids"]}
+
+
+def revise_library_extensions(
+    config: AdobeTagsConfig,
+    library_id: str,
+    origin_extension_ids: list[str],
+    *,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Plan or create fixed extension revisions in a library from their heads.
+
+    Treat a relationship conflict as a failure and keep existing revisions.
+    """
+    operation = _library_revision_operation(library_id, "extensions", origin_extension_ids)
+    result = {"operation": operation, "revised_count": 0, "new_extension_ids": []}
+    if not dry_run:
+        revised = _revise_library_resources(config, library_id, "extensions", origin_extension_ids,
+                                            retry_conflict=False)
+        result.update(revised_count=revised["revised_count"], new_extension_ids=revised["new_ids"])
+    return result
+
 
 
 def get_library_environment_id(config: AdobeTagsConfig, library_id: str) -> str:

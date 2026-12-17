@@ -5,6 +5,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from megaton_lib.audit.providers.tag_config import adobe_tags
 from megaton_lib.audit.providers.tag_config import extension_workflow as flow
 
 
@@ -63,75 +64,90 @@ def reactor(monkeypatch):
 
     def patch(config, path, body, *, single_attempt):
         assert single_attempt
-        data = body["data"]
-        if "attributes" in data:
-            head["attributes"]["settings"] = data["attributes"]["settings"]
-            head["attributes"]["updated_at"] = "H2"
-        else:
-            assert data["meta"] == {"action": "revise"}
-            head["meta"]["latest_revision_number"] += 1
+        assert "meta" not in body["data"]
+        head["attributes"]["settings"] = body["data"]["attributes"]["settings"]
+        head["attributes"]["updated_at"] = "H2"
         return {"data": deepcopy(head)}
 
+    def revise(config, library_id, origin_ids, *, dry_run=True):
+        result = adobe_tags.revise_library_extensions(config, library_id, origin_ids)
+        if not dry_run:
+            assert head["attributes"]["settings"] == AFTER
+            members.append(revision)
+            head["meta"]["latest_revision_number"] += 1
+            result.update(revised_count=1, new_extension_ids=[revision["id"]])
+        return result
+
     api._reactor_patch.side_effect = patch
-    api._reactor_post.side_effect = lambda config, path, body: members.append(revision)
+    api.revise_library_extensions.side_effect = revise
     api.remove_library_resources.side_effect = lambda *args, **kwargs: resources["rules"].clear()
     monkeypatch.setattr(flow, "api", api)
     monkeypatch.setattr(flow, "wait_for_build_completion", Mock(return_value={"status": "succeeded"}))
     return SimpleNamespace(api=api, head=head, revision=revision, library=library, members=members, routes=routes)
 
 
-def get_plan(config, *, allow_descriptor_fallback=False):
+def get_plan(config):
     before = flow.read_extension_library_state(config, "LB1", "EX1")
-    return flow.plan_extension_library_update(config, extension_id="EX1", before=before, settings=AFTER, rule_id="RL1",
-                                              allow_descriptor_fallback=allow_descriptor_fallback)
+    return flow.plan_extension_library_update(config, extension_id="EX1", before=before, settings=AFTER, rule_id="RL1")
 
 
-def test_revise_dry_run_preserves_serialized_settings(config, reactor):
-    result = flow.revise_extension_settings(config, "EX1", AFTER, expected_settings=BEFORE)
-    save, revise = [operation["body"]["data"] for operation in result["operations"]]
-    assert save == {"id": "EX1", "type": "extensions", "attributes": {"settings": AFTER}}
-    assert revise == {"id": "EX1", "type": "extensions", "meta": {"action": "revise"}}
-    assert result["settings_fallback"] is None
-    assert result["revision_id"] is None
+def library_revise_calls(reactor):
+    return [request for request in reactor.api.revise_library_extensions.call_args_list
+            if request.kwargs.get("dry_run") is False]
+
+
+def test_save_dry_run_preserves_serialized_settings(config, reactor):
+    result = flow.apply_extension_settings(config, "EX1", AFTER, expected_settings=BEFORE)
+    assert result["operation"]["body"]["data"] == {
+        "id": "EX1", "type": "extensions", "attributes": {"settings": AFTER},
+    }
+    assert result["applied"] is False
     assert json.loads(BEFORE) == {"text": "a"}
     reactor.api._reactor_patch.assert_not_called()
 
 
-def test_revise_rejects_format_drift_before_write(config, reactor):
+def test_save_rejects_format_drift_before_write(config, reactor):
     with pytest.raises(RuntimeError, match="expected text"):
-        flow.revise_extension_settings(config, "EX1", AFTER, expected_settings=BEFORE + " ", dry_run=False)
+        flow.apply_extension_settings(config, "EX1", AFTER, expected_settings=BEFORE + " ", dry_run=False)
     reactor.api._reactor_patch.assert_not_called()
 
 
-def test_attach_dry_run_and_idempotence(config, reactor):
-    planned = flow.add_library_extension_revision(config, "LB1", "EX5", extension_id="EX1")
-    assert planned["operation"]["body"]["data"] == [{"id": "EX5", "type": "extensions"}]
-    reactor.api._reactor_post.assert_not_called()
-    reactor.members.append(reactor.revision)
-    assert not flow.add_library_extension_revision(config, "LB1", "EX5", extension_id="EX1", dry_run=False)["added"]
-    reactor.api._reactor_post.assert_not_called()
+@pytest.mark.parametrize("status", [200, 409])
+def test_library_revision_uses_one_shared_post_without_conflict_recovery(config, monkeypatch, status):
+    config.base_url = "https://reactor.example"
+    response = Mock(status_code=status, text="response")
+    response.json.return_value = {"data": [{"id": "EX5"}]}
+    post = Mock(return_value=response)
+    delete = Mock()
+    monkeypatch.setattr(adobe_tags.requests, "post", post)
+    monkeypatch.setattr(adobe_tags, "_get_auth_headers", Mock(return_value={}))
+    monkeypatch.setattr(adobe_tags, "_reactor_delete", delete)
+    plan = adobe_tags.revise_library_extensions(config, "LB1", ["EX1"])
+    assert plan["operation"]["body"] == {"data": [{"id": "EX1", "type": "extensions", "meta": {"action": "revise"}}]}
+    post.assert_not_called()
+    if status == 200:
+        result = adobe_tags.revise_library_extensions(config, "LB1", ["EX1"], dry_run=False)
+        assert result["new_extension_ids"] == ["EX5"]
+    else:
+        with pytest.raises(RuntimeError, match="409"):
+            adobe_tags.revise_library_extensions(config, "LB1", ["EX1"], dry_run=False)
+    post.assert_called_once_with("https://reactor.example/libraries/LB1/relationships/extensions",
+                                 headers={}, json=plan["operation"]["body"], timeout=30, allow_redirects=False)
+    delete.assert_not_called()
 
 
-@pytest.mark.parametrize("change", ["library_property", "library_state", "environment", "origin", "other_revision", "head"])
-def test_attach_rejects_unsuitable_revision_or_scope(config, reactor, change):
+@pytest.mark.parametrize("change", ["library_property", "library_state", "environment"])
+def test_plan_rejects_unsuitable_scope(config, reactor, change):
     if change == "library_property":
         reactor.routes["/libraries/LB1/property"]["id"] = "PR2"
     if change == "library_state":
         reactor.library["attributes"]["state"] = "published"
     if change == "environment":
         reactor.routes["/libraries/LB1/environment"]["attributes"]["stage"] = "production"
-    if change == "origin":
-        reactor.revision["relationships"] = relationship("origin", "EX2")
-    if change == "other_revision":
-        old = {"id": "EX4"}
-        reactor.members.append(old)
-        reactor.api._paginated_list.side_effect = lambda cfg, path: (
-            reactor.members if path.endswith("/extensions") else [old, reactor.revision]
-        )
-    revision_id = "EX1" if change == "head" else "EX5"
     with pytest.raises(RuntimeError):
-        flow.add_library_extension_revision(config, "LB1", revision_id, extension_id="EX1", dry_run=False)
-    reactor.api._reactor_post.assert_not_called()
+        get_plan(config)
+    reactor.api._reactor_patch.assert_not_called()
+    assert not library_revise_calls(reactor)
 
 
 def test_rollout_write_order_and_readback(config, reactor):
@@ -140,12 +156,12 @@ def test_rollout_write_order_and_readback(config, reactor):
     flow.apply_extension_library_update(config, plan, record=record)
     assert not record.mock_calls
     flow.apply_extension_library_update(config, plan, record=record, dry_run=False)
-    names = {"_reactor_patch", "_reactor_post", "remove_library_resources", "build_library"}
-    assert [op for op in reactor.api.mock_calls if op[0] in names] == [
+    names = {"_reactor_patch", "revise_library_extensions", "remove_library_resources", "build_library"}
+    mutations = [op for op in reactor.api.mock_calls if op[0] in names
+                 and (op[0] != "revise_library_extensions" or op.kwargs.get("dry_run") is False)]
+    assert mutations == [
         call._reactor_patch(config, "/extensions/EX1", plan["operations"][0]["body"], single_attempt=True),
-        call._reactor_patch(config, "/extensions/EX1", plan["operations"][1]["body"], single_attempt=True),
-        call._reactor_post(config, "/libraries/LB1/relationships/extensions",
-                           {"data": [{"type": "extensions", "id": "EX5"}]}),
+        call.revise_library_extensions(config, "LB1", ["EX1"], dry_run=False),
         call.remove_library_resources(config, "LB1", "rules", ["RL2"], dry_run=False),
         call.build_library(config, "LB1"),
     ]
@@ -159,27 +175,44 @@ def test_rollout_stops_before_any_mutation_on_drift(config, reactor):
     with pytest.raises(RuntimeError, match="reviewed plan"):
         flow.apply_extension_library_update(config, plan, record=Mock(), dry_run=False)
     reactor.api._reactor_patch.assert_not_called()
-    reactor.api._reactor_post.assert_not_called()
+    assert not library_revise_calls(reactor)
     reactor.api.build_library.assert_not_called()
 
 
-def test_rollout_stops_after_mismatched_revision(config, reactor):
+@pytest.mark.parametrize("change", ["settings", "origin"])
+def test_rollout_stops_after_mismatched_revision(config, reactor, change):
     plan = get_plan(config)
-    reactor.revision["attributes"]["settings"] = AFTER + " "
+    if change == "settings":
+        reactor.revision["attributes"]["settings"] = AFTER + " "
+    else:
+        reactor.revision["relationships"] = relationship("origin", "EX2")
     with pytest.raises(RuntimeError, match="fixed extension revision"):
         flow.apply_extension_library_update(config, plan, record=Mock(), dry_run=False)
-    assert reactor.api._reactor_patch.call_count == 2
-    reactor.api._reactor_post.assert_not_called()
+    reactor.api._reactor_patch.assert_called_once()
+    assert len(library_revise_calls(reactor)) == 1
     reactor.api.remove_library_resources.assert_not_called()
     reactor.api.build_library.assert_not_called()
 
 
-def test_rollout_stops_after_unverified_attachment(config, reactor):
+@pytest.mark.parametrize("change", ["no_new_member", "no_increment", "conflict"])
+def test_rollout_stops_on_unverified_library_revision(config, reactor, change):
     plan = get_plan(config)
-    reactor.api._reactor_post.side_effect = None
-    with pytest.raises(RuntimeError, match="extension readback"):
+    original = reactor.api.revise_library_extensions.side_effect
+
+    def revise(cfg, library_id, ids, *, dry_run=True):
+        if not dry_run and change == "conflict":
+            raise RuntimeError("Reactor returned 409")
+        result = original(cfg, library_id, ids, dry_run=dry_run)
+        if not dry_run and change == "no_new_member":
+            reactor.members.pop()
+        if not dry_run and change == "no_increment":
+            reactor.head["meta"]["latest_revision_number"] -= 1
+        return result
+
+    reactor.api.revise_library_extensions.side_effect = revise
+    with pytest.raises(RuntimeError, match="after revising|409"):
         flow.apply_extension_library_update(config, plan, record=Mock(), dry_run=False)
-    reactor.api._reactor_post.assert_called_once()
+    assert len(library_revise_calls(reactor)) == 1
     reactor.api.remove_library_resources.assert_not_called()
     reactor.api.build_library.assert_not_called()
 
@@ -190,10 +223,10 @@ def test_rollout_rejects_replacement_before_revising(config, reactor):
     reactor.api._paginated_list.side_effect = lambda cfg, path: (
         reactor.members if path.endswith("/extensions") else [old, reactor.revision]
     )
-    with pytest.raises(RuntimeError, match="another revision"):
+    with pytest.raises(RuntimeError, match="contains a revision"):
         get_plan(config)
     reactor.api._reactor_patch.assert_not_called()
-    reactor.api._reactor_post.assert_not_called()
+    assert not library_revise_calls(reactor)
 
 
 def test_rollout_records_noop_patch_response_before_readback_failure(config, reactor):
@@ -216,7 +249,7 @@ def test_rollout_records_noop_patch_response_before_readback_failure(config, rea
         "settings_returned_as_text": True, "settings_match_request": False, "settings_match_preflight": True,
     })
     reactor.api._reactor_patch.assert_called_once()
-    reactor.api._reactor_post.assert_not_called()
+    assert not library_revise_calls(reactor)
     reactor.api.remove_library_resources.assert_not_called()
     reactor.api.build_library.assert_not_called()
 
@@ -241,34 +274,9 @@ def test_revision_response_summary_omits_raw_settings_and_untyped_metadata(react
     assert BEFORE not in json.dumps(summary) and AFTER not in json.dumps(summary)
 
 
-def test_reviewed_fallback_can_save_only_after_noop(config, reactor):
-    plan = get_plan(config, allow_descriptor_fallback=True)
-    save, revise, *_ = plan["operations"]
-    fallback = plan["settings_fallback"]
-    assert len(plan["operations"]) == 5
-    assert fallback["body"]["data"]["attributes"] == {"settings": AFTER, "delegate_descriptor_id": DESCRIPTOR}
-    patch = reactor.api._reactor_patch
-    existing_side_effect = patch.side_effect
-
-    def ignore_first_save(cfg, path, body, *, single_attempt):
-        if body == save["body"]:
-            return {"data": deepcopy(reactor.head)}
-        return existing_side_effect(cfg, path, body, single_attempt=single_attempt)
-
-    patch.side_effect = ignore_first_save
-    record = Mock()
-    flow.apply_extension_library_update(config, plan, record=record, dry_run=False)
-    assert [request.args[2] for request in patch.call_args_list] == [
-        save["body"], fallback["body"], revise["body"],
-    ]
-    response_stages = [args[1]["stage"] for args, _ in record.call_args_list if args[0] == "extension_patch_response"]
-    assert response_stages == ["extension settings save", "extension settings save with delegate descriptor",
-                               "extension head revise"]
-
-
 @pytest.mark.parametrize("unexpected", ["different_settings", "revision_advanced", "not_head", "http_error"])
-def test_fallback_stops_on_unexpected_first_save(config, reactor, unexpected):
-    plan = get_plan(config, allow_descriptor_fallback=True)
+def test_rollout_stops_on_unexpected_settings_save(config, reactor, unexpected):
+    plan = get_plan(config)
 
     def failed_save(*args, **kwargs):
         if unexpected == "different_settings":
@@ -285,25 +293,7 @@ def test_fallback_stops_on_unexpected_first_save(config, reactor, unexpected):
     with pytest.raises(RuntimeError):
         flow.apply_extension_library_update(config, plan, record=Mock(), dry_run=False)
     reactor.api._reactor_patch.assert_called_once()
-    reactor.api._reactor_post.assert_not_called()
-
-
-def test_failed_fallback_is_attempted_only_once(config, reactor):
-    plan = get_plan(config, allow_descriptor_fallback=True)
-    reactor.api._reactor_patch.side_effect = None
-    reactor.api._reactor_patch.return_value = {}
-    with pytest.raises(RuntimeError, match="settings save readback"):
-        flow.apply_extension_library_update(config, plan, record=Mock(), dry_run=False)
-    assert reactor.api._reactor_patch.call_count == 2
-    reactor.api._reactor_post.assert_not_called()
-
-
-def test_fallback_is_unused_when_first_save_works(config, reactor):
-    plan = get_plan(config, allow_descriptor_fallback=True)
-    flow.apply_extension_library_update(config, plan, record=Mock(), dry_run=False)
-    assert reactor.api._reactor_patch.call_count == 2
-    assert all(request.args[2] != plan["settings_fallback"]["body"]
-               for request in reactor.api._reactor_patch.call_args_list)
+    assert not library_revise_calls(reactor)
 
 
 def test_single_attempt_patch_does_not_retry_404(config, monkeypatch):
@@ -318,23 +308,3 @@ def test_single_attempt_patch_does_not_retry_404(config, monkeypatch):
     request.assert_called_once()
     assert request.call_args.kwargs["allow_redirects"] is False
     retry.assert_not_called()
-
-
-def test_rollout_stops_if_revise_returns_without_increment(config, reactor):
-    plan = get_plan(config)
-    save_patch = reactor.api._reactor_patch.side_effect
-
-    def ignore_revise(cfg, path, body, *, single_attempt):
-        if "meta" in body["data"]:
-            return {"data": deepcopy(reactor.head)}
-        return save_patch(cfg, path, body, single_attempt=single_attempt)
-
-    reactor.api._reactor_patch.side_effect = ignore_revise
-    with pytest.raises(RuntimeError, match="requested revision"):
-        flow.apply_extension_library_update(config, plan, record=Mock(), dry_run=False)
-    assert reactor.head["attributes"]["settings"] == AFTER
-    assert reactor.head["meta"]["latest_revision_number"] == 4
-    assert reactor.api._reactor_patch.call_count == 2
-    reactor.api._reactor_post.assert_not_called()
-    reactor.api.remove_library_resources.assert_not_called()
-    reactor.api.build_library.assert_not_called()
