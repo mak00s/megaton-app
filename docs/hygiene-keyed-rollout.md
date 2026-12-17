@@ -130,6 +130,20 @@ Record the run URL and job conclusions, the push SHA, and the reported
 trusted and scanned SHAs when available. For blocked jobs, record the
 deployment rule outcome. Record explicitly when a run or a SHA is absent.
 
+Classify every keyed run as exactly one of four states, with the log line
+or run annotation that shows it:
+
+- not run: no run exists, the run failed at startup, or the keyed job was
+  skipped or blocked. Record GitHub's stated reason.
+- missing key: the scan step ran with an empty key and failed.
+- detection failure: the scan step ran with a matching key and reported
+  a finding.
+- scan success: the scan step ran with a matching key and passed.
+
+Only the last state is a verified scan. The main-only trigger and the
+environment's own branch restriction are separate controls. The non-main
+trial below verifies the environment restriction by itself.
+
 | Trial | Expected result and evidence |
 | --- | --- |
 | Missing key | On the approved push that installs the synthetic `ci` set, before the dummy secret is installed, the scan step runs with an empty key and both jobs fail. A skipped keyed job or an absent result job fails the trial. This run also serves as the failed-scan evidence for the result job. |
@@ -146,6 +160,17 @@ the production set, which does not match the invented identifier. The
 first successful production scan verifies in GitHub that the synthetic
 set no longer governs the scan, alongside the candidate verification in
 step 7.2.
+
+Failures between the HMAC trial's merge and the first production scan are
+expected. Record the start and end of that window with the push SHAs, and
+label each failed run in it as a known trial failure. Handle a failure with
+any other cause, or one outside the window, as described in "When a keyed
+scan fails".
+
+Record the end of the rehearsal separately from the first production
+success: the dummy environment secret is deleted, and after PR B the
+registry on `main` holds no synthetic `ci` data, as shown by candidate
+verification.
 
 Keep synthetic strings that match secret patterns out of `main`: they
 would cause persistent failures in the key-free history scan. Detection
@@ -409,6 +434,27 @@ publishing command with `--body-file`. Before PR A that file is
 comment and compare it with the checked file. Stop if they differ.
 Repeat the check, publication and readback for every body edit and
 every new comment.
+
+## When a keyed scan fails
+
+Keyed CI detects after publication. A detection failure on `main` means
+the content is already public, so it is handled as a possible disclosure,
+not as a broken build.
+
+- Who is notified: the repository owner, by GitHub's notification for the
+  failed workflow run on `main`.
+- Who checks: the session or person responsible for this repository's
+  hygiene checks, on every failed or missing keyed run after a merge.
+- First actions, in order: stop further pushes and merges to this
+  repository; classify the run using the four states above; if it is a
+  detection failure outside a recorded trial window, find the commit and
+  the kind of finding with a local keyed scan, without copying the finding
+  into any public text; then hand the facts and the decision on the
+  response to the owner. Rewriting history, deleting refs and contacting
+  anyone else are the owner's decisions.
+- A missing-key or not-run state after production cutover means the scan
+  did not happen. Treat the merged content as unverified until a keyed
+  scan succeeds.
 
 ## Stop if verification fails
 
