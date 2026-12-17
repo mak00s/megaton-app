@@ -57,7 +57,8 @@ For this public repository, install the local pre-commit/index and pre-push/hist
 hygiene hooks with `python3 tools/install_git_hooks.py` after cloning. Pre-commit
 uses the local `origin/main` for early feedback. The pre-push gate fetches the
 checker from `origin` before publication. The checker selects the denylist set
-matching the key assigned to CI or to the local development machine. See
+matching the assigned key. Set the local expected name in
+`repository-hygiene.set` beside the key file. See
 [publication safety](docs/USAGE.md#publication-safety-checks) and the
 [owner procedure for keyed CI](docs/hygiene-keyed-rollout.md).
 

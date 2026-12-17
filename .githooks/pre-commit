@@ -6,4 +6,22 @@ checker=$(git show refs/remotes/origin/main:tools/check_repository_hygiene.py) |
     echo "Repository hygiene check failed: cannot load checker from origin/main." >&2
     exit 1
 }
-printf '%s\n' "$checker" | "${REPOSITORY_HYGIENE_PYTHON:-python3}" -I - --staged
+set -- --staged
+# Match the options supported by the fetched checker.
+case "$checker" in
+    *--expect-set*--allow-retiring-set*)
+        key_file=${REPOSITORY_HYGIENE_KEY_FILE:-"$HOME/.config/megaton-app/repository-hygiene.key"}
+        case "$key_file" in
+            "~/"*) key_file="$HOME/${key_file#\~/}" ;;
+        esac
+        set_file="$(dirname -- "$key_file")/repository-hygiene.set"
+        if [ -e "$set_file" ] || [ -L "$set_file" ]; then
+            [ -f "$set_file" ] || exit 1
+            expected_set=$(cat -- "$set_file") || exit 1
+            set -- "$@" --expect-set "$expected_set"
+        else
+            set -- "$@" --allow-retiring-set
+        fi
+        ;;
+esac
+printf '%s\n' "$checker" | "${REPOSITORY_HYGIENE_PYTHON:-python3}" -I - "$@"

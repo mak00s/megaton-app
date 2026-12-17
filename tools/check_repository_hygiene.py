@@ -28,6 +28,7 @@ from pathlib import Path
 
 KEY_ENV = "REPOSITORY_HYGIENE_KEY"
 KEY_FILE_ENV = "REPOSITORY_HYGIENE_KEY_FILE"
+EXPECT_SET_ENV = "REPOSITORY_HYGIENE_EXPECT_SET"
 DEFAULT_KEY_FILE = Path.home() / ".config" / "megaton-app" / "repository-hygiene.key"
 # Detects a wrong or truncated key, which would otherwise pass everything.
 KEY_CHECK_TEXT = "megaton-app repository hygiene key check"
@@ -37,6 +38,8 @@ OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 # HMAC-SHA256 values of the fixed key check and the casefolded identifiers.
 DENYLISTS = {
     "legacy": {
+        "list_version": None,
+        "retiring": True,
         "key_check": "710186edca67cc8a71d72d9b22496e2300ec8f89810b945946f252216cbef530",
         "tokens": frozenset({
             "00d683982472ee75220d269c9b335bf5c001fc3c5e15571fe17aaed95d45e987",
@@ -90,11 +93,19 @@ _KEY: bytes | None = None
 _ACTIVE_TOKEN_MACS: frozenset[str] = frozenset()
 
 
+def _normalize_identifier(identifier: str) -> str:
+    return identifier.casefold()
+
+
 def _token_mac(token: str, key: bytes | None = None) -> str:
     key = _KEY if key is None else key
     if key is None:
         raise RuntimeError("hygiene key is not loaded")
-    return hmac.new(key, token.casefold().encode(), hashlib.sha256).hexdigest()
+    return hmac.new(key, _normalize_identifier(token).encode(), hashlib.sha256).hexdigest()
+
+
+def _read_key_file(path: Path) -> bytes:
+    return path.read_text(encoding="utf-8").strip().encode()
 
 
 def load_key() -> bytes | None:
@@ -103,7 +114,7 @@ def load_key() -> bytes | None:
     if not value:
         path = Path(os.environ.get(KEY_FILE_ENV, "") or DEFAULT_KEY_FILE).expanduser()
         try:
-            value = path.read_text(encoding="utf-8").strip()
+            return _read_key_file(path) or None
         except OSError:
             return None
     return value.encode() if value else None
@@ -323,18 +334,41 @@ def _run_checks(args: argparse.Namespace) -> int:
     _ACTIVE_TOKEN_MACS = frozenset()
     if not DENYLISTS:
         return _report_incomplete("no denylist sets configured", summary_only=args.summary_only)
+    active_versions: set[str] = set()
+    key_checks: set[str] = set()
     for name, denylist in DENYLISTS.items():
         if not denylist["tokens"]:
             return _report_incomplete(f"denylist set {name} is empty", summary_only=args.summary_only)
+        version = denylist.get("list_version")
+        if not (name == "legacy" and denylist.get("retiring") and version is None):
+            if not isinstance(version, str) or not version:
+                return _report_incomplete(f"denylist set {name} has no list version",
+                                          summary_only=args.summary_only)
+            if not denylist.get("retiring"):
+                active_versions.add(version)
+        if denylist["key_check"] in key_checks:
+            return _report_incomplete("denylist sets have duplicate key-check MACs",
+                                      summary_only=args.summary_only)
+        key_checks.add(denylist["key_check"])
+    if len(active_versions) > 1:
+        return _report_incomplete("active denylist sets have different list versions",
+                                  summary_only=args.summary_only)
     if args.list_denylist_sets:
         for name, denylist in sorted(DENYLISTS.items()):
-            print(f"{name}: {len(denylist['tokens'])}")
+            status = "retiring" if denylist.get("retiring") else "active"
+            print(f"{name}: {len(denylist['tokens'])}; list version {denylist.get('list_version') or 'unversioned'}; {status}")
         return 0
+
+    expected = args.expect_set
+    if expected is None:
+        expected = os.environ.get(EXPECT_SET_ENV) or None
+    if args.summary_only and not expected:
+        return _report_incomplete("--summary-only requires an expected denylist set", summary_only=True)
 
     key = load_key()
     coverage = "secrets only"
     if key is None:
-        if not args.allow_missing_key:
+        if expected is not None or not args.allow_missing_key:
             return _report_incomplete(
                 f"denylist key not found; set {KEY_ENV} or {KEY_FILE_ENV}, "
                 "or pass --allow-missing-key to run secret-pattern checks only",
@@ -348,16 +382,16 @@ def _run_checks(args: argparse.Namespace) -> int:
             name for name, denylist in DENYLISTS.items()
             if hmac.compare_digest(key_check, denylist["key_check"])
         ]
-        if not matches:
+        name = matches[0] if matches else None
+        if (name is None
+                or (expected is not None and name != expected)
+                or (DENYLISTS[name].get("retiring") and expected != name and not args.allow_retiring_set)):
             return _report_incomplete("denylist key does not match this repository's denylist",
                                       summary_only=args.summary_only)
-        if len(matches) != 1:
-            return _report_incomplete("denylist key matches multiple denylist sets",
-                                      summary_only=args.summary_only)
-        name = matches[0]
         _KEY = key
         _ACTIVE_TOKEN_MACS = DENYLISTS[name]["tokens"]
-        coverage = f"identifiers and secrets; denylist set {name}"
+        version = DENYLISTS[name].get("list_version") or "unversioned"
+        coverage = f"identifiers and secrets; denylist set {name}; list version {version}"
     history = []
     if args.history:
         if _git("rev-parse", "--is-shallow-repository").strip() == "true":
@@ -397,6 +431,14 @@ def main(argv: list[str] | None = None) -> int:
         help="also check all commits, identities, messages and tags (needs a full clone)",
     )
     parser.add_argument(
+        "--expect-set", metavar="NAME",
+        help=f"require this denylist set (overrides {EXPECT_SET_ENV})",
+    )
+    parser.add_argument(
+        "--allow-retiring-set", action="store_true",
+        help="allow a retiring set when no specific set is expected",
+    )
+    parser.add_argument(
         "--allow-missing-key",
         action="store_true",
         help="run only the secret-pattern checks when the denylist key is unavailable",
@@ -410,7 +452,7 @@ def main(argv: list[str] | None = None) -> int:
     output_options.add_argument(
         "--list-denylist-sets",
         action="store_true",
-        help="list the denylist set names and token counts without loading a key",
+        help="list set names, counts, versions and retirement status without loading a key",
     )
     args = parser.parse_args(argv)
     try:

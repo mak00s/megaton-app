@@ -1127,7 +1127,7 @@ hygiene_check
 hygiene_check --staged
 # Review history and metadata locally with the tracked version.
 hygiene_check --history
-# List the published set names and identifier counts without loading a key.
+# List the published set names, counts, versions and retirement status without loading a key.
 hygiene_check --list-denylist-sets
 ```
 
@@ -1143,10 +1143,14 @@ and pre-push requires a full clone. Never use `--allow-missing-key` or
 `--no-verify` for publication. Set `REPOSITORY_HYGIENE_PYTHON` to select a local
 Python interpreter. The checker uses only the standard library.
 
-Use the key assigned to this location. The checker selects its matching
-denylist set automatically and names that set in the default success output.
-Recheck the set name after a key change. Use the counts to verify that all
-sets have the same number of entries when updating the denylist.
+Use the key assigned to this location. Write its expected set name on one
+line in `repository-hygiene.set` beside the key file. When supported by the
+published checker, the hooks pass that name to `--expect-set`. The default
+success output shows the selected set and list version. For a manual keyed
+check, pass `--expect-set` or set `REPOSITORY_HYGIENE_EXPECT_SET`. The argument
+takes precedence. The rollout describes when hooks fall back to allowing a
+retiring set before a selector is installed. To prepare or verify a version,
+use `tools/generate_hygiene_denylists.py` with private inputs outside the worktree.
 
 The installer preserves custom hook setups; integrate the checks manually if it
 refuses. `core.hooksPath=.githooks` is local config and must be installed in each

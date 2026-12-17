@@ -90,7 +90,7 @@ jobs:
           # --history includes refs/remotes/pr/head without checking it out.
           printf 'trusted_sha=%s\nscanned_sha=%s\n' "$GITHUB_SHA" "$scanned_sha" >> "$GITHUB_OUTPUT"
           printf 'Trusted main SHA `%s`\n\nScanned SHA `%s`\n' "$GITHUB_SHA" "$scanned_sha" >> "$GITHUB_STEP_SUMMARY"
-          python -I tools/check_repository_hygiene.py --history --summary-only
+          python -I tools/check_repository_hygiene.py --history --summary-only --expect-set ci
 
   repository-hygiene-result:
     name: Keyed repository hygiene result
