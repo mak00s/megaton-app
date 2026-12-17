@@ -115,8 +115,9 @@ the trusted main jobs and blocks access by other refs.
 
 Run the clean and new-head trials before introducing synthetic findings.
 Close trial PRs and delete trial branches and tags before unrelated scans.
-The scanner covers all fetched history. If the owner elects to require the
-result job, verify it against the current PR head while keeping existing
+The scanner covers all fetched history. Decide whether to require the result
+job only after production is verified in step 6, because sub-step 6.3 expects
+that job to fail on the MAC update PR. If the owner then elects to require it, verify it against the current PR head while keeping existing
 required checks. Forks and unlisted participants need a reviewed
 same-repository PR route if that requirement blocks their merges.
 
@@ -135,8 +136,13 @@ same-repository PR route if that requirement blocks their merges.
    3. Prepare the matching key-check and denylist MACs from the authorized
       private source and open the reviewed MAC update PR. Its keyed run uses
       the checker on `main`, which still has the old MACs, with the new key.
-      It must reach the scan step and fail. Record that run as the mismatch
-      evidence. The key-free checks decide this merge.
+      It must reach the scan step and must not succeed. The keyed log gives
+      one line for every failure, so it does not show the cause. The owner
+      takes the mismatch evidence locally instead: with the new key and the
+      checker still on `main`, the default output reports that the key does
+      not match the denylist. Record that message, not the key. The key-free
+      checks decide this merge, so the result job must not be a required
+      check yet.
    4. Merge the MAC update. The keyed run for that `main` push must succeed.
       Compare the merged MACs with the reviewed generated output so that a
       missed denylist entry is noticed.
@@ -161,7 +167,8 @@ Key and denylist versions during step 6:
   because the checker embeds a single MAC set, and any key that matches a
   published MAC set is enough to test guesses against the denylist. Separate
   keys per place would publish more MAC sets without protecting the list. The
-  local copies therefore remain the residual risk described at the top.
+  local copies therefore remain the residual risk described at the top, and
+  the isolation claim covers only how GitHub hands the key to jobs.
 - Record the start of the keyed CI outage when the old secret is deleted.
   When production is verified, add the end of the outage and how merges
   were decided during it. History already published cannot be withdrawn.
