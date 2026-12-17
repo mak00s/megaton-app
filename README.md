@@ -58,7 +58,8 @@ hygiene hooks with `python3 tools/install_git_hooks.py` after cloning. Pre-commi
 uses the local `origin/main` for early feedback. The pre-push gate fetches the
 checker from `origin` before publication. The checker selects the denylist set
 matching the assigned key. Set the local expected name in
-`~/.config/megaton-app/repository-hygiene.set`. See
+`~/.config/megaton-app/repository-hygiene.set`. Keyed CI scans published
+history only after pushes to `main`. See
 [publication safety](docs/USAGE.md#publication-safety-checks) and the
 [owner procedure for keyed CI](docs/hygiene-keyed-rollout.md).
 

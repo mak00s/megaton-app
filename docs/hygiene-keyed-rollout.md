@@ -1,25 +1,16 @@
 # Keyed repository hygiene rollout
 
-## Current state
-
-Steps 1–4 are complete. The workflow with pinned Actions is on `main`,
-the old repository secret has been deleted, and the environment is
-restricted to `main`. The environment has no secret and the allowlist is
-unset. Keyed CI is suspended. The current keyed workflow failure on `main`
-is expected. Resume at step 5 by merging PR A.
-
 ## Purpose and limits
 
-The purpose is to close the path by which CI can disclose the hygiene key.
-Keyed CI detects findings after content reaches GitHub. The local pre-push
-hook is the check before publication, and pre-commit gives earlier feedback.
+Keyed CI detects findings only after a push to `main`, when it scans the
+published history. It does not run for PRs, so there is no keyed CI gate
+before merging. The local pre-push hook checks content before publication.
+The key-free Tests workflow checks for secret patterns on pushes and PRs,
+and the local pre-commit hook gives earlier feedback.
 
-The result job reports a detection outcome. A writer may be able to change
-an ordinary PR workflow and produce a successful check with the same name.
-The PR scan also cannot inspect the commit message GitHub creates at merge
-time. The protected `main` push scan examines the published history afterward
-and can catch findings in either case. The owner decides whether to require
-the result check after testing its behavior on GitHub.
+GitHub restricts `pull_request_target` by default in public repositories.
+Keep that restriction in place. The keyed result job only appears on
+`main` pushes and cannot serve as a required PR check. Do not require it.
 
 Code running as a local developer can read that developer's key file. This
 includes hooks from the working branch. Separating the CI key does not close
@@ -30,6 +21,16 @@ Separate keys let the owner retire or rotate one location's key without
 interrupting the other locations. Anyone who obtains any one key can still
 test guesses against its published denylist MACs. Previously published MACs,
 including the `legacy` set, remain in Git history after retirement.
+
+## Current state
+
+Steps 1–5 are complete. The per-location key support and the workflow
+with pinned Actions are on `main`. The old repository secret was deleted,
+and the `repository-hygiene` environment was created with a `main`-only
+restriction. The environment secret is unset, so keyed CI is suspended.
+In GitHub trials, PR events failed at startup under the public-repository
+restriction, while `main` push runs started. Begin step 6 after the
+push-only workflow reaches `main`.
 
 ## What may be claimed, and when
 
@@ -46,11 +47,7 @@ including the `legacy` set, remain in Git history after retirement.
   For routine checks during migration, only local checks on machines
   still awaiting their switch may accept the retiring set. Step 7.5
   uses a controlled before-and-after check to document retirement.
-- Isolation does not make CI a pre-publication control, and it does not make
-  merging safe by itself. While no trusted check can be enforced, keep the
-  existing independent review and decide each merge individually.
-- Run the same-name check trial only in an isolated trial with synthetic,
-  non-sensitive content.
+- Keep the existing independent review and decide each merge individually.
 - A scan path that only a separate principal can run is a design option for
   later. Decisions on delegating pull requests to automation, or on adding
   credentials for it, wait until isolation has been demonstrated.
@@ -84,7 +81,7 @@ and this runbook. The registry must contain only `legacy` at this point.
 Leave the existing `legacy` data as-is and keep real keys and MACs of the
 new private list out of PR A.
 Keep the key-free checks active. Keyed CI stays suspended until a matching
-`ci` set and key are present. Treat an unconfigured, skipped or unrun
+No `ci` set or CI key exists yet. Treat an unconfigured, skipped or unrun
 keyed check as unverified.
 
 After the merge, pause pushes from each development clone until it has
@@ -98,59 +95,55 @@ A stale pre-commit can still pass against an older `origin/main`.
 
 1. Follow the generation workflow in step 7.1 using a reviewed export of
    `main` after PR A. Use a harmless random dummy key of at least 32 bytes
-   after trimming and two or three invented identifiers. Use a trial
-   list version and generate JSON for the `ci` set only.
+   after trimming and two or three invented identifiers. Use a trial list
+   version and generate JSON for the `ci` set only.
 2. Open a data-only trial PR. Follow step 7.2 to apply the JSON with
    `--keep-set legacy`, verify the exported candidate with
    `--verify --candidate`, and confirm that the diff is confined to the
-   marked block. Merge the trial PR and verify the merged candidate.
+   marked block. Merge the trial PR while the environment secret is absent.
+   Verify the merged candidate and record the missing-key trial on its push.
 3. Install the dummy key as the environment secret `REPOSITORY_HYGIENE_KEY`.
-   Set `HYGIENE_TRUSTED_ACTORS` as a repository Actions variable containing
-   a JSON array of exact GitHub logins for the trial. The settings change
-   does not trigger a run. Use an approved `main` update and a fresh event
-   on a clean same-repository PR. Confirm that the clean control passes
-   before proceeding through the other trials one at a time.
-4. After the trials pass, delete the dummy environment secret, close the
-   trial PRs, delete their branches and tags, and confirm the cleanup. Remove any
-   temporary trial allowlist entries. Leave the synthetic `ci` data in
-   `main` until PR B replaces that same set with production data. If any
-   trial fails, stop before creating or installing real keys or
-   proceeding with PR B. Keep the old repository secret absent.
+   The settings change does not trigger a run. Use an approved `main`
+   update for the clean control. After it passes, run the environment and
+   result-job trials. Run the HMAC detection trial last with the same dummy
+   key and synthetic `ci` set.
+4. After the trials, delete the dummy environment secret, close any open
+   trial PRs, delete their branches and tags, and confirm the cleanup.
+   Leave the synthetic `ci` set in `main` until PR B replaces it with
+   production data. Proceed to production cutover after the trials pass.
+   If a trial fails, follow the stop conditions below. Keep the old
+   repository secret absent.
+
+The workflow no longer uses `HYGIENE_TRUSTED_ACTORS`. If the variable
+still exists, the owner may remove it.
 
 ### Trial evidence
 
-Record the run URL and job conclusions, the trusted main SHA, the current
-PR head or push SHA, the scanned SHA if available, and the merge-box status.
-For blocked jobs, record the deployment rule outcome. Record explicitly when
-there is no run or scanned SHA. Verify that the main-only environment accepts
-the trusted main jobs and blocks access by other refs.
+Record the run URL and job conclusions, the push SHA, and the reported
+trusted and scanned SHAs when available. For blocked jobs, record the
+deployment rule outcome. Record explicitly when a run or a SHA is absent.
 
 | Trial | Expected result and evidence |
 | --- | --- |
-| Clean same-repository PR | The PR author, original actor and triggering actor are exact allowlist members. Both jobs succeed and the reported scanned SHA matches the current head. |
-| New head after a passing run | Update the clean PR. The new head needs a new scan. A run whose fetched head differs from its event SHA fails. Record whether the merge box associates the result with the current head. |
-| Synthetic secret pattern | Add a harmless string matching a secret pattern. The owner can add a reviewed test file in GitHub's editor because the local hook blocks its push. Keep secret-scanning protections enabled. Both jobs fail, and the scan reports the same one-line failure used for scan errors. |
-| Synthetic HMAC identifier | First verify that a clean control PR passes with the same dummy key and trusted checker SHA. Clean up that trial's refs. Then add only a synthetic identifier from the trial list to the equivalent clean content in a fresh PR. The synthetic `ci` set is already on `main`. The keyed scan and result job fail. Record both runs and confirm they used the same trusted SHA. |
-| Key for a different location | Local synthetic tests cover rejection when a key for a set such as `dev-a` is used with `--expect-set ci`. A GitHub trial is optional. If run, add the alternate synthetic set at the same trial list version through the same data-only process. Confirm its dummy key fails in the environment, then restore the trial `ci` key. |
-| Non-main environment access | Use a probe targeting the environment on a branch push and a same-repository PR event. Reference only the dummy secret and log whether it is present. Record whether GitHub blocks the job or starts it with an empty secret. A present value fails the isolation trial. |
-| Fork and missing allowlist | Check that a fork PR and an unset allowlist skip the keyed job and fail the result job. Record the merge-box outcome separately. |
-| Malformed allowlist | Try malformed JSON, a JSON string containing the actor name, and an array with a non-string member. Validation fails before the scan step. For valid strings, verify that an exact match passes and a substring does not. |
-| Rerun | Rerun an eligible PR once as an allowlisted actor and once as an unlisted actor. Record the original and rerun actors and the job conclusions. The unlisted rerun fails validation before the scan step, the only step given the key. Rerunning with a changed PR head must fail the SHA comparison. |
-| Tag push | Use a synthetic tag on a commit already in `main`. The key-free ancestry check runs and the keyed workflow does not run for the tag. Try an environment probe referencing only the dummy secret on the tag push and record whether it is blocked or receives an empty value. A present value fails the isolation trial. |
-| Same check name from a PR workflow | In a synthetic PR, have an ordinary PR job report success under the result job's name while the trusted scan has no successful result. Record the check origins and whether GitHub permits merging. This tests the limits of check enforcement. |
-| Failure, cancellation or no run | Record GitHub's handling of a failed scan, a cancelled run and an absent check. Confirm the result job follows the keyed outcome on a normal `main` push produced by an approved merge. |
+| Missing key | The approved push that installs the synthetic `ci` set fails before the dummy secret is installed. Before the push-only change, a `main` push was observed to skip the keyed job because of the variable condition. With the push-only workflow, the scan should run with an empty key and fail. Record whether the keyed job failed or was skipped. The result job must fail if it runs. |
+| Clean control | With the synthetic `ci` set on `main` and the matching dummy key in the environment, both jobs succeed on an approved `main` update. Both reported SHAs match the push SHA. |
+| Non-main environment access | On a trial branch, add a probe workflow targeting the environment on branch and tag pushes. Use a trial tag pointing to the branch commit containing the probe. The probe logs only whether the dummy secret is present. For each push, record whether GitHub blocks the job or gives it an empty secret. A present value fails the trial. The key-free ancestry job should reject the tag if its commit is outside `main` history. Delete the trial branch and tag and confirm their removal before the HMAC trial. |
+| Failure, cancellation or no run | The result job succeeds only for a successful keyed job. Record the result job on a failed scan, and record whether GitHub cancels the result job or runs it and reports failure when the keyed job is cancelled. If the workflow does not run, there is no successful result. |
+| Synthetic HMAC identifier | Merge a harmless change containing an invented identifier from the synthetic `ci` set via an approved PR. On the resulting `main` push, both jobs fail, and both reported SHAs match the push SHA. Keep all checker changes out of this trial. |
 
-Run the clean and new-head trials before introducing synthetic findings.
-After each trial, close its PRs and remove its branch and tag refs before
-starting the next trial. Confirm those refs are absent from the next scan's
-fetched history. Restore the known-good allowlist and dummy `ci` key after
-any trial that changes them. Keep the reviewed checker SHA and dummy key
-fixed between the clean HMAC control and the identifier-only trial.
-The scanner covers all fetched history. Decide whether to require the result
-job only after production is verified in step 7. If the owner elects to
-require it, verify it against the current PR head while keeping existing
-required checks. Forks and unlisted participants need a reviewed
-same-repository PR route if that requirement blocks their merges.
+The HMAC trial's identifier stays in `main` history, so keyed scans
+continue to fail while the synthetic `ci` set is active, even if a later
+commit removes the identifier from the working tree. Run this trial last,
+then proceed to production cutover. PR B replaces the synthetic set with
+the production set, which does not match the invented identifier. The
+first successful production scan verifies in GitHub that the synthetic
+set no longer governs the scan, alongside the candidate verification in
+step 7.2.
+
+Keep synthetic strings that match secret patterns out of `main`: they
+would cause persistent failures in the key-free history scan. Detection
+of those patterns has already been verified by the key-free CI and local
+tests.
 
 ## Step 7. Generate and activate the production keys
 
@@ -248,11 +241,9 @@ Repeat the export and verification for the merged `main` SHA.
 ### 7.3 Activate CI
 
 Install the CI key only in the environment as `REPOSITORY_HYGIENE_KEY`.
-Set the reviewed `HYGIENE_TRUSTED_ACTORS` repository Actions variable.
-These settings do not start a run. Use an approved `main` update and a
-fresh event on an eligible PR to verify CI. Record the trusted and scanned
-SHAs and compare them with the events. CI requires `ci` and rejects the
-`legacy` key.
+Use an approved `main` update to trigger a push run and verify that both
+jobs succeed. Compare the trusted and scanned SHAs with the push SHA.
+CI requires the production `ci` set and rejects the `legacy` key.
 
 ### 7.4 Switch one development machine at a time
 
@@ -337,11 +328,11 @@ a supplied key, it requires an exact match with the trusted checker.
 | Stage | Keyed CI | Real keys | Local coverage |
 | --- | --- | --- | --- |
 | 5. PR A | Suspended. | The existing retiring key is used only for local checks. | Resume pushes after updating and verifying each clone. |
-| 6. Dummy trials | Uses the synthetic `ci` set and dummy environment key during trials. Returns to suspended after cleanup. | No production CI or development keys are created for the trials. | Updated clones can still use `legacy` while the selector is absent. |
+| 6. Dummy trials | Runs on `main` pushes. Verifies failure before key installation, success with a matching dummy key, then persistent HMAC detection until cutover. Returns to suspended after dummy key removal. | No production CI or development keys are created for the trials. | Updated clones can still use `legacy` while the selector is absent. |
 | 7.1–7.2. Generate and merge PR B | Suspended until the production key is installed. | New keys are held in the owner-controlled generation location. | Local checks continue with `legacy`. |
-| 7.3. Activate CI | Eligible events require the production `ci` set. | CI key in the environment. Development keys await provisioning. | Local checks continue with `legacy` until the switch. |
-| 7.4. Switch development keys | Eligible events require the production `ci` set. | Each development key is installed on its assigned machine. Owner-only storage retains the verification inputs. Under the same-account exception, keep the temporary inputs through step 7.5. | Each clone uses its own set after switching. |
-| 7.5. Retire legacy | Eligible events require the production `ci` set. | The owner-only canonical inputs remain available. For the same-account exception, clean up the temporary inputs after retirement verification. | Both clones use their own sets. Close the migration record after verifying rejection of the old key and the completion conditions above. |
+| 7.3. Activate CI | `main` pushes require the production `ci` set. | CI key in the environment. Development keys await provisioning. | Local checks continue with `legacy` until the switch. |
+| 7.4. Switch development keys | `main` pushes require the production `ci` set. | Each development key is installed on its assigned machine. Owner-only storage retains the verification inputs. Under the same-account exception, keep the temporary inputs through step 7.5. | Each clone uses its own set after switching. |
+| 7.5. Retire legacy | `main` pushes require the production `ci` set. | The owner-only canonical inputs remain available. For the same-account exception, clean up the temporary inputs after retirement verification. | Both clones use their own sets. Close the migration record after verifying rejection of the old key and the completion conditions above. |
 
 ## Rotate one location or update the identifier list
 
@@ -416,6 +407,4 @@ If environment isolation, keyed detection or production verification fails,
 treat keyed CI as unestablished and pause the rollout. After a dummy-trial
 failure, stop before creating or installing real keys or proceeding with PR B.
 Clean up the dummy secret and trial refs. The owner decides how to recover.
-Keep the old repository secret absent. A same-name check that allows
-merging is evidence about merge enforcement for the owner to record and
-consider separately.
+Keep the old repository secret absent.

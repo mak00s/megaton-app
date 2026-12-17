@@ -1168,13 +1168,13 @@ changes to them before running Git operations with access to the local key.
 If history fails, stop before pushing; sanitizing the working copy does not fix
 already committed private content. Findings redact matched values/private paths.
 
-The Tests workflow scans for secret patterns without a key. The keyed workflow
-uses the event's main SHA and the key from the `repository-hygiene`
-environment. Its scan reports the outcome and the two SHAs. Use the default
-output of the local checker to see finding details. **Keyed repository hygiene
-result** reports the trusted scan outcome after publication. The owner decides
-whether to require it after testing GitHub's behavior. The key-free tag job
-checks whether a tag points into `main` history.
+The Tests workflow scans for secret patterns without a key on pushes and PRs.
+The keyed workflow runs only after a push to `main`. It uses the pushed SHA
+and the key from the `repository-hygiene` environment to scan published
+history. **Keyed repository hygiene result** reports the scan outcome on the
+push. It is unavailable on PRs, so do not configure it as a required PR check.
+Use the default output of the local checker to see finding details. The
+key-free tag job checks whether a tag points into `main` history.
 See the [owner rollout procedure](hygiene-keyed-rollout.md).
 
 ## Query Completeness
