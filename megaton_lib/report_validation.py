@@ -373,6 +373,11 @@ class ExecutionTracker:
         note: str = "",
         start_row: int | None = None,
     ) -> bool:
+        """Save a table and record its data write in the run summary.
+
+        The return value does not indicate whether data was written.
+        The summary entry's mode distinguishes an overwrite from a skipped data write.
+        """
         if self._skip_if_disabled(gs_url, sheet_name):
             return False
         saved = save_sheet_table(
@@ -383,7 +388,9 @@ class ExecutionTracker:
             sort_by=sort_by,
             start_row=start_row,
         )
-        if saved:
+        if saved and len(df) == 0:
+            self.record_sheet_event(gs_url, sheet_name, "skipped_write", note="empty_dataframe")
+        elif saved:
             self.record_sheet_event(
                 gs_url,
                 sheet_name,

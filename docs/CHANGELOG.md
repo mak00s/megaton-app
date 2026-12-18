@@ -4,6 +4,10 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Record zero-row report `save_sheet` calls as `skipped_write` with note
+  `empty_dataframe` and `rows: null`. The megaton call and return value stay the same.
+  Behavior change: the empty table is no longer cached for validation, so a later
+  `open_sheet_df` in the same run returns the rows still on the sheet instead of an empty table.
 - Run keyed CI only after pushes to `main`. Its result job succeeds only when
   the keyed scan succeeds. Tag ancestry checks run without a key.
   Pre-push fetches the published main checker before scanning.
