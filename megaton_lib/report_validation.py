@@ -325,16 +325,16 @@ class ExecutionTracker:
         gs_url: str,
         sheet_name: str,
         *,
-        strict: bool = False,
+        strict: bool = True,
     ) -> pd.DataFrame:
         """Read a worksheet into a DataFrame.
 
         Parameters
         ----------
         strict:
-            When *True*, propagate any read error to the caller instead of
-            returning an empty DataFrame.  Use this for cumulative sheets
-            where silently losing the existing data would cause overwrites.
+            By default, propagate read errors to the caller. Pass *False*
+            to log a warning and return an empty DataFrame on failure.
+            A successfully read worksheet with no rows returns an empty DataFrame.
         """
         try:
             return self.normalize_sheet_df(
