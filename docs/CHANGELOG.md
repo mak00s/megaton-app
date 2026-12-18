@@ -4,6 +4,10 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- **Behavior change** — `ExecutionTracker.read_sheet_df` and `ReportRun.read_sheet_df`
+  now propagate read errors by default. Pass `strict=False` to restore the warning
+  and empty DataFrame on failure.
+
 - Open a public issue for the repository owner when the keyed hygiene scan job
   on `main` does not succeed. The issue contains run metadata only.
 - Run keyed CI only after pushes to `main`. Its result job succeeds only when
