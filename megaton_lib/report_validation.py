@@ -498,14 +498,17 @@ class ExecutionTracker:
         *,
         gs_url: str,
         sheet_name: str,
-        df: pd.DataFrame,
+        df: pd.DataFrame | None,
         note: str = "",
     ) -> bool:
         if self._skip_if_disabled(gs_url, sheet_name):
             return False
+        if df is None or df.empty:
+            self.logger.info("[skip] %s: no rows", sheet_name)
+            return False
         if not mg.open.sheet(gs_url):
             raise RuntimeError(f"Could not open sheet URL: {gs_url}")
-        mg.append.to.sheet(sheet_name=sheet_name)
+        mg.append.to.sheet(sheet_name=sheet_name, df=df)
         self.record_sheet_event(
             gs_url,
             sheet_name,

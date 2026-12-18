@@ -9,6 +9,9 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
   rewrite cells entered by people. Saves require the original snapshot,
   recheck the sheet and write only appended rows and empty cells using
   `RAW`. Use `create_page_ledger` to initialize a missing or empty sheet.
+- Fix `tracker.append_sheet` to append the supplied DataFrame instead of
+  implicitly using `mg.report.data`. An empty DataFrame or `None` now returns
+  `False` without opening the spreadsheet or recording an append.
 
 - Open a public issue for the repository owner when the keyed hygiene scan job
   on `main` does not succeed. The issue contains run metadata only.
