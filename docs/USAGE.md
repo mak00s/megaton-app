@@ -1173,6 +1173,8 @@ The keyed workflow runs only after a push to `main`. It uses the pushed SHA
 and the key from the `repository-hygiene` environment to scan published
 history. **Keyed repository hygiene result** reports the scan outcome on the
 push. It is unavailable on PRs, so do not configure it as a required PR check.
+**Keyed repository hygiene alert** opens a public issue for the repository owner
+when the keyed scan job does not succeed. Keep scan findings out of the issue.
 Use the default output of the local checker to see finding details. The
 key-free tag job checks whether a tag points into `main` history.
 See the [owner rollout procedure](hygiene-keyed-rollout.md).

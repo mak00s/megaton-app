@@ -1,7 +1,8 @@
 # Runs only on pushes to main. Never checks out or executes PR code.
 # Do not add pull_request_target. Public repositories restrict it by default,
 # and this repository keeps that restriction in place.
-# Never restore caches or consume artifacts. Do not grant additional permissions.
+# Never restore caches or consume artifacts. Only the alert job gets additional
+# permissions (issues: write). It uses neither repository code nor the scan key.
 name: Keyed repository hygiene
 
 on:
@@ -57,3 +58,41 @@ jobs:
         env:
           KEYED_RESULT: ${{ needs.repository-hygiene-keyed.result }}
         run: test "$KEYED_RESULT" = success
+
+  repository-hygiene-alert:
+    name: Keyed repository hygiene alert
+    needs: repository-hygiene-keyed
+    if: always() && needs.repository-hygiene-keyed.result != 'success'
+    permissions: {issues: write}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open a public issue for the repository owner
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          KEYED_RESULT: ${{ needs.repository-hygiene-keyed.result }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          case "$KEYED_RESULT" in
+            failure|cancelled|skipped) ;;
+            *) KEYED_RESULT=unknown ;;
+          esac
+
+          gh issue create \
+            --title "Keyed repository hygiene did not succeed on main (${SHA:0:7})" \
+            --assignee "$OWNER" \
+            --body-file - <<EOF
+          @$OWNER, follow the [When a keyed scan fails](${RUN_URL%/actions/runs/*}/blob/main/docs/hygiene-keyed-rollout.md#when-a-keyed-scan-fails) procedure.
+
+          - Keyed scan status: $KEYED_RESULT
+          - Commit SHA: $SHA
+          - [Workflow run]($RUN_URL), attempt $RUN_ATTEMPT
+
+          This issue was created automatically and contains no scan findings.
+          Do not post findings or sensitive values in this public issue.
+          The status alone cannot distinguish a detection from a missing key, a scan that did not run, or a cancellation.
+          EOF

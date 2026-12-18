@@ -102,7 +102,7 @@ A stale pre-commit can still pass against an older `origin/main`.
    `--verify --candidate`, and confirm that the diff is confined to the
    marked block. Merge the trial PR while the environment secret is absent.
    Verify the merged candidate. On the push from this merge, the scan step
-   must run with an empty key and both jobs must fail. Do not install the
+   must run with an empty key and the keyed scan and result jobs must fail. Do not install the
    dummy key until this failure is recorded. A skipped keyed job or a
    missing result job fails the trial.
 3. Install the dummy key as the environment secret `REPOSITORY_HYGIENE_KEY`.
@@ -158,11 +158,11 @@ trial below verifies the environment restriction by itself.
 
 | Trial | Expected result and evidence |
 | --- | --- |
-| Missing key | On the approved push that installs the synthetic `ci` set, before the dummy secret is installed, the scan step runs with an empty key and both jobs fail. A skipped keyed job or an absent result job fails the trial. This run also serves as the failed-scan evidence for the result job. |
-| Clean control | With the synthetic `ci` set on `main` and the matching dummy key in the environment, both jobs succeed on an approved `main` update. Both reported SHAs match the push SHA. |
+| Missing key | On the approved push that installs the synthetic `ci` set, before the dummy secret is installed, the scan step runs with an empty key and the keyed scan and result jobs fail. A skipped keyed job or an absent result job fails the trial. This run also serves as the failed-scan evidence for the result job. |
+| Clean control | With the synthetic `ci` set on `main` and the matching dummy key in the environment, the keyed scan and result jobs succeed on an approved `main` update. Both reported SHAs match the push SHA. |
 | Non-main environment access | On a trial branch, add a probe workflow targeting the environment on branch and tag pushes. Use a trial tag pointing to the branch commit containing the probe. The probe logs only whether the dummy secret is present. For each push, record whether GitHub blocks the job or gives it an empty secret. A present value fails the trial. The key-free ancestry job should reject the tag if its commit is outside `main` history. Delete the trial branch and tag and confirm their removal before the HMAC trial. |
 | Failure, cancellation or no run | The result job succeeds only for a successful keyed job. Use the missing-key run as the failed-scan record. For cancellation, cancel the keyed job on a run started by a separate harmless PR merge, and record whether GitHub cancels the result job or runs it and reports failure. If the workflow does not run, there is no successful result. |
-| Synthetic HMAC identifier | Merge a harmless change containing an invented identifier from the synthetic `ci` set via an approved PR. On the resulting `main` push, both jobs fail, and both reported SHAs match the push SHA. Keep all checker changes out of this trial. The person who merged reports the failed run to the owner; record how and when the owner received it. |
+| Synthetic HMAC identifier | Merge a harmless change containing an invented identifier from the synthetic `ci` set via an approved PR. On the resulting `main` push, the keyed scan and result jobs fail, and both reported SHAs match the push SHA. Keep all checker changes out of this trial. The person who merged reports the failed run to the owner; record how and when the owner received it. |
 
 The HMAC trial's identifier stays in `main` history, so keyed scans
 continue to fail while the synthetic `ci` set is active, even if a later
@@ -287,7 +287,7 @@ Repeat the export and verification for the merged `main` SHA.
 Install the CI key only in the environment as `REPOSITORY_HYGIENE_KEY`.
 Installing the secret does not trigger a run. Merge a harmless
 documentation-only PR through the normal checks, independent review and
-approval, then verify that both jobs succeed on the resulting push.
+approval, then verify that the keyed scan and result jobs succeed on the resulting push.
 Record the push SHA and compare it with the trusted and scanned SHAs.
 CI requires the production `ci` set and rejects the `legacy` key.
 
@@ -453,21 +453,22 @@ Keyed CI detects after publication. A detection failure on `main` means
 the content is already public, so it is handled as a possible disclosure,
 not as a broken build.
 
-- How the owner learns of it: do not rely on GitHub's workflow failure
-  notification. It is opt-in and goes only to the user who triggered the
-  run, so it can miss the owner. Until an owner-directed alert exists,
-  the documented monitor is the merge procedure itself: whoever merges
-  into `main` waits for the keyed run on that push, records its state,
-  and reports any state other than scan success to the owner directly
-  and at once. No further merge starts until that state is recorded.
+- **Keyed repository hygiene alert** opens a public issue and assigns and
+  mentions the repository owner when the keyed scan job does not succeed.
+  The issue records the job status, commit SHA, workflow run and attempt.
+  Scan findings and sensitive values must stay out of the issue, including
+  its comments.
+- Whoever merges into `main` waits for the keyed run on that push, records
+  its state and immediately reports any state other than scan success to
+  the owner directly. Wait for that record before starting another merge.
+  GitHub's standard workflow failure notification can miss the owner.
 - Who checks: the person or session that performed the merge. A merge
   whose keyed run was not checked counts as unverified.
 - Production cutover is complete only after this monitor has been
   exercised: in the rehearsal, the HMAC detection trial must end with
   the owner actually receiving the report. Record how and when it
-  arrived. An automated alert that opens an issue for the owner on a
-  failed keyed run is a planned follow-up; when added, it must be tested
-  the same way before the manual check is relaxed.
+  arrived. Keep the manual merge check in place until a test confirms that
+  the repository owner actually receives the automated issue notification.
 - First actions, in order: stop further pushes and merges to this
   repository; classify the run using the five states above; if it is a
   detection failure outside a recorded trial window, find the commit and
