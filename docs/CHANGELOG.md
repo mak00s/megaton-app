@@ -4,6 +4,10 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Fix `tracker.append_sheet` to append the supplied DataFrame instead of
+  implicitly using `mg.report.data`. An empty DataFrame or `None` now returns
+  `False` without opening the spreadsheet or recording an append.
+
 - Open a public issue for the repository owner when the keyed hygiene scan job
   on `main` does not succeed. The issue contains run metadata only.
 - Run keyed CI only after pushes to `main`. Its result job succeeds only when

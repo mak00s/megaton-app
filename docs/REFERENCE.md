@@ -420,7 +420,7 @@ Failure:
 | `tracker.replace_sheet_groups(mg, gs_url=, sheet_name=, df_new=, remove_group_keys=)` | グループ単位で置換 |
 | `tracker.duplicate_sheet(mg, gs_url=, source_sheet_name=, new_sheet_name=)` | シート複製 |
 | `tracker.update_sheet_cells(mg, gs_url=, cells_to_update=)` | セル更新 |
-| `tracker.append_sheet(mg, gs_url=, sheet_name=, df=)` | 追記 |
+| `tracker.append_sheet(mg, gs_url=, sheet_name=, df=)` | 指定した `df` を追記。空の表または `None` の場合は追記せず `False` を返す |
 
 全メソッドは `write_enabled=False` 時にスキップし、run summary に `mode="skipped_write"` として記録する。
 
