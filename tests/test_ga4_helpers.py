@@ -7,8 +7,12 @@ import pandas as pd
 import pytest
 
 from megaton_lib.ga4_helpers import (
+    SiteCollectionError,
+    SiteCollectionOutcome,
+    SiteFailure,
     build_filter,
     collect_site_frames,
+    collect_site_frames_with_outcome,
     fetch_named_clinic_report_data_or_empty,
     merge_dataframes,
     report_data_or_empty,
@@ -160,6 +164,152 @@ class TestCollectSiteFrames:
         frames = collect_site_frames(mg, sites, fetch_fn=fetch_fn, warn_label="_test")
         assert len(frames) == 1
         assert frames[0]["clinic"].iloc[0] == "B"
+
+
+class TestSiteCollectionOutcome:
+    @pytest.fixture
+    def sites(self):
+        return pd.DataFrame({"clinic": ["A", "B"], "ga4_property_id": ["111", "222"]})
+
+    def test_all_failed_by_default(self, sites):
+        fetch = MagicMock(side_effect=[RuntimeError("boom"), ValueError("bad response")])
+
+        with pytest.raises(
+            SiteCollectionError, match=r"2 of 2.*A \(RuntimeError\).*B \(ValueError\)",
+        ) as exc:
+            collect_site_frames(MagicMock(), sites, fetch_fn=fetch)
+
+        outcome = exc.value.outcome
+        assert outcome.status == "all_failed"
+        assert outcome == SiteCollectionOutcome(
+            attempted=2,
+            with_rows=0,
+            empty=0,
+            failed=(
+                SiteFailure("A", "111", "RuntimeError", "boom"),
+                SiteFailure("B", "222", "ValueError", "bad response"),
+            ),
+            skipped=0,
+        )
+
+    def test_single_site_failure(self, sites):
+        fetch = MagicMock(side_effect=RuntimeError("boom"))
+
+        with pytest.raises(SiteCollectionError) as exc:
+            collect_site_frames_with_outcome(MagicMock(), sites.iloc[:1], fetch_fn=fetch)
+
+        assert exc.value.outcome.status == "all_failed"
+        assert exc.value.outcome.attempted == 1
+
+    def test_property_selection_failure_is_counted(self, sites):
+        mg = MagicMock()
+        mg.use_property.side_effect = PermissionError("denied")
+        fetch = MagicMock()
+
+        with pytest.raises(SiteCollectionError) as exc:
+            collect_site_frames_with_outcome(mg, sites, fetch_fn=fetch)
+
+        fetch.assert_not_called()
+        assert exc.value.outcome.status == "all_failed"
+        assert exc.value.outcome.failed == (
+            SiteFailure("A", "111", "PermissionError", "denied"),
+            SiteFailure("B", "222", "PermissionError", "denied"),
+        )
+
+    def test_partial_failure_returns_frames_and_details(self, sites, capsys):
+        frame = pd.DataFrame({"rows": [1]})
+        fetch = MagicMock(side_effect=[RuntimeError("boom"), frame])
+
+        frames, outcome = collect_site_frames_with_outcome(
+            MagicMock(), sites, fetch_fn=fetch, warn_label="_test",
+        )
+
+        assert len(frames) == 1
+        assert frames[0] is frame
+        assert outcome.status == "partial"
+        assert outcome == SiteCollectionOutcome(
+            2, 1, 0, (SiteFailure("A", "111", "RuntimeError", "boom"),), 0,
+        )
+        assert capsys.readouterr().out == "[warn] _test clinic failed: A (111) boom\n"
+
+    def test_raise_on_partial_failure_even_when_success_is_empty(self, sites):
+        fetch = MagicMock(side_effect=[RuntimeError("boom"), None])
+
+        with pytest.raises(SiteCollectionError) as exc:
+            collect_site_frames(MagicMock(), sites, fetch_fn=fetch, on_partial_failure="raise")
+
+        assert exc.value.outcome.status == "partial"
+        assert exc.value.outcome.empty == 1
+        assert fetch.call_count == 2
+
+    def test_warn_on_all_failed_returns_empty_list(self, sites, capsys):
+        fetch = MagicMock(side_effect=ValueError("bad response"))
+
+        assert collect_site_frames(MagicMock(), sites, fetch_fn=fetch, on_all_failed="warn") == []
+        assert capsys.readouterr().out.splitlines() == [
+            "[warn] ga4 clinic failed: A (111) bad response",
+            "[warn] ga4 clinic failed: B (222) bad response",
+        ]
+
+    def test_failure_details_truncate_long_message(self, sites, capsys):
+        message = "x" * 300
+        fetch = MagicMock(side_effect=ValueError(message))
+
+        frames, outcome = collect_site_frames_with_outcome(
+            MagicMock(), sites.iloc[:1], fetch_fn=fetch, on_all_failed="warn",
+        )
+
+        assert frames == []
+        assert outcome.status == "all_failed"
+        assert outcome.failed[0].message == message[:197] + "..."
+        assert capsys.readouterr().out == f"[warn] ga4 clinic failed: A (111) {message}\n"
+
+    def test_success_with_zero_rows(self, sites):
+        fetch = MagicMock(side_effect=[pd.DataFrame(), None])
+
+        frames, outcome = collect_site_frames_with_outcome(MagicMock(), sites, fetch_fn=fetch)
+
+        assert frames == []
+        assert outcome.status == "ok"
+        assert outcome == SiteCollectionOutcome(2, 0, 2, (), 0)
+
+    @pytest.mark.parametrize(("case", "skipped"), [("empty", 0), ("excluded", 2), ("missing", 2)])
+    def test_no_sites_attempted(self, sites, case, skipped):
+        if case == "empty":
+            sites = sites.iloc[:0]
+        elif case == "missing":
+            sites["ga4_property_id"] = ["", None]
+        mg = MagicMock()
+        fetch = MagicMock()
+
+        frames, outcome = collect_site_frames_with_outcome(
+            mg, sites, fetch_fn=fetch, skip_clinics={"A", "B"} if case == "excluded" else None,
+        )
+
+        assert frames == []
+        assert outcome.status == "no_sites"
+        assert outcome == SiteCollectionOutcome(0, 0, 0, (), skipped)
+        mg.use_property.assert_not_called()
+        fetch.assert_not_called()
+
+    @pytest.mark.parametrize("policy", ["on_all_failed", "on_partial_failure"])
+    def test_invalid_policy_fails_before_collection(self, sites, policy):
+        mg = MagicMock()
+        fetch = MagicMock()
+
+        with pytest.raises(ValueError, match=policy):
+            collect_site_frames(mg, sites, fetch_fn=fetch, **{policy: "ignore"})
+
+        mg.use_property.assert_not_called()
+        fetch.assert_not_called()
+
+    def test_keyboard_interrupt_propagates(self, sites, capsys):
+        fetch = MagicMock(side_effect=KeyboardInterrupt)
+
+        with pytest.raises(KeyboardInterrupt):
+            collect_site_frames(MagicMock(), sites, fetch_fn=fetch)
+
+        assert capsys.readouterr().out == ""
 
 
 class TestRunReportDataOrEmpty:
