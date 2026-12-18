@@ -1,4 +1,23 @@
 #!/bin/sh
 set -eu
 cd "$(git rev-parse --show-toplevel)"
-exec "${REPOSITORY_HYGIENE_PYTHON:-python3}" tools/check_repository_hygiene.py --staged
+export GIT_NO_REPLACE_OBJECTS=1
+if ! checker_sha=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}' 2>/dev/null) ||
+   ! checker=$(git show "$checker_sha:tools/check_repository_hygiene.py"); then
+    echo "Repository hygiene check failed: cannot load checker from origin/main." >&2
+    exit 1
+fi
+printf 'Using checker from origin/main %s\n' "$checker_sha"
+set -- --staged
+# Read only the fixed selector and validate the key path before running the checker.
+expected_set=$(env -u REPOSITORY_HYGIENE_KEY "${REPOSITORY_HYGIENE_PYTHON:-python3}" -I .githooks/hygiene-settings.py)
+case "$checker" in
+    *--expect-set*--allow-retiring-set*)
+        if [ -n "$expected_set" ]; then
+            set -- "$@" --expect-set "$expected_set"
+        else
+            set -- "$@" --allow-retiring-set
+        fi
+        ;;
+esac
+printf '%s\n' "$checker" | "${REPOSITORY_HYGIENE_PYTHON:-python3}" -I - "$@"

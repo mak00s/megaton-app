@@ -54,8 +54,20 @@ intentional partial extracts require `allow_incomplete=True`. See
 [query completeness](docs/USAGE.md#query-completeness).
 
 For this public repository, install the local pre-commit/index and pre-push/history
-hygiene gates with `python3 tools/install_git_hooks.py` after cloning. Key setup
-and pre-add checks: [publication safety](docs/USAGE.md#publication-safety-checks).
+hygiene hooks with `python3 tools/install_git_hooks.py` after cloning. Pre-commit
+uses the local `origin/main` for early feedback. The pre-push gate fetches the
+checker from `origin` before publication. The checker selects the denylist set
+matching the assigned key. Set the local expected name in
+`~/.config/megaton-app/repository-hygiene.set`. Keyed CI scans published
+history only after pushes to `main`. See
+[publication safety](docs/USAGE.md#publication-safety-checks) and the
+[owner procedure for keyed CI](docs/hygiene-keyed-rollout.md).
+
+Changes reach `main` only through a pull request. Work on a branch, run the
+tests, let the hygiene hooks pass before pushing, and keep additions to
+`megaton_lib` generic: client-specific rules and identifiers belong in the
+repository that uses the library. Releases and version pins in consumers are
+separate steps.
 
 The distribution is currently named `megaton-app`, but it installs only the
 reusable `megaton_lib` package. The `scripts/` and `app/` directories are

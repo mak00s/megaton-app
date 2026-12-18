@@ -1,0 +1,59 @@
+# Runs only on pushes to main. Never checks out or executes PR code.
+# Do not add pull_request_target. Public repositories restrict it by default,
+# and this repository keeps that restriction in place.
+# Never restore caches or consume artifacts. Do not grant additional permissions.
+name: Keyed repository hygiene
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  GIT_NO_REPLACE_OBJECTS: '1'
+
+jobs:
+  repository-hygiene-keyed:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: repository-hygiene
+    outputs:
+      trusted_sha: ${{ steps.scan.outputs.trusted_sha }}
+      scanned_sha: ${{ steps.scan.outputs.scanned_sha }}
+    steps:
+      - name: Checkout trusted main commit
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version-file: '.python-version'
+
+      - name: Scan history
+        id: scan
+        env:
+          REPOSITORY_HYGIENE_KEY: ${{ secrets.REPOSITORY_HYGIENE_KEY }}
+          REPOSITORY_HYGIENE_KEY_FILE: /dev/null
+        run: |
+          printf 'trusted_sha=%s\nscanned_sha=%s\n' "$GITHUB_SHA" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          printf 'Trusted main SHA `%s`\n\nScanned SHA `%s`\n' "$GITHUB_SHA" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          python -I tools/check_repository_hygiene.py --history --summary-only --expect-set ci
+
+  repository-hygiene-result:
+    name: Keyed repository hygiene result
+    if: always()
+    needs: repository-hygiene-keyed
+    permissions: {}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require successful keyed scan
+        env:
+          KEYED_RESULT: ${{ needs.repository-hygiene-keyed.result }}
+        run: test "$KEYED_RESULT" = success

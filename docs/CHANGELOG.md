@@ -8,6 +8,11 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
   `empty_dataframe` and `rows: null`. The megaton call and return value stay the same.
   Behavior change: the empty table is no longer cached for validation, so a later
   `open_sheet_df` in the same run returns the rows still on the sheet instead of an empty table.
+- Run keyed CI only after pushes to `main`. Its result job succeeds only when
+  the keyed scan succeeds. Tag ancestry checks run without a key.
+  Pre-push fetches the published main checker before scanning.
+- Support separate hygiene keys with expected set names, versioned denylists and a key-free set listing.
+  Generate public MAC data from a reviewed export and apply or verify candidate blocks without executing them.
 
 - Extend reviewed Docs replacements to existing table cells and list paragraphs.
   Add guarded deletion of body tables, standalone image paragraphs and blank
