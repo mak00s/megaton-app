@@ -1443,6 +1443,68 @@ Notes:
   `overwrite_gspread_worksheet()` remain as compatibility aliases; prefer
   the short names above for new low-level batchUpdate code
 
+### Page Ledger (`megaton_lib.page_ledger`)
+
+Use a values-only worksheet (default `pages`) with lowercase headers in row 1.
+`LEDGER_COLUMNS` defines the standard order:
+`page, lang, title, description, published, group, order, status, notes`.
+Append report-specific columns on the right. Each `(page, lang)` must be unique.
+Language may be blank. Page and language matches are case-sensitive.
+
+| Function | Description |
+|----------|-------------|
+| `normalize_page_ledger(df, *, extra_columns=())` | Check required columns without reordering them. Trim headers, preserve cell text and convert missing values to empty strings. Skip blank rows and reject rows with values but no `page`. |
+| `read_page_ledger(mg, *, sheet_url, sheet_name="pages", extra_columns=())` | Read displayed strings through `fetch_worksheet_values` (the default Sheets render option is `FORMATTED_VALUE`). A header-only sheet yields an empty frame with columns. Missing headers raise `PageLedgerError`. Read errors propagate. |
+| `add_new_pages(ledger, discovered)` | Return the updated ledger and appended rows. Use the first discovery per new key, copy only columns present in the ledger and leave human fields blank. |
+| `fill_blank_cells(ledger, values, *, columns=FILL_COLUMNS)` | Return the updated ledger and a change table (`page, lang, column, value`). Fill only blank metadata for existing keys using the first source row per key. `columns` may name report-specific columns that exist in the ledger. Key and human columns are rejected. |
+| `apply_page_ledger(df, ledger, *, page_col="page", lang_col=None, drop_status=("hide", "old"), unlisted="last")` | Attach `group`, `order`, `status`, `title`, `published` and a boolean `unlisted` flag, filter and sort report rows. |
+| `page_ledger_view(ledger, *, columns, drop_status=("hide", "old"), lang_order=None)` | Build a positional view from a mapping or ordered pairs of output name and source column. Use `None` for a blank column. |
+| `save_page_ledger(mg, *, sheet_url, sheet_name="pages", ledger, original)` | Compare with the required read snapshot. Append new rows and fill empty cells only. Return `False` without writing if nothing changed. |
+| `create_page_ledger(mg, *, sheet_url, sheet_name="pages", ledger)` | Initialize a missing or completely empty worksheet with headers and optional initial rows using `RAW`. Reject any existing content, including headers. |
+
+Reports never rewrite cells entered by people. Keep the frame returned by
+`read_page_ledger` as `original` and pass the new frame from `add_new_pages`
+or `fill_blank_cells` as `ledger`. Displayed strings such as `001`, `1,2`
+and `NaN` remain intact. Only empty strings are eligible for filling.
+Whitespace in an existing cell counts as content.
+
+- The snapshot stores physical row numbers and the last sheet row in
+  `DataFrame.attrs` (`sheet_rows`, `last_row`). Blank gaps stay in place.
+  Before writing, the helper reads the sheet once more and rejects changes
+  to the displayed table or row positions. This check cannot prevent edits
+  between that read and the write. Use a values-only sheet without formulas.
+- Saves reject edits to keys, human fields or populated cells, row deletions,
+  reordering and column changes. Appended rows must leave human fields empty.
+  One `RAW` values batch targets the individual empty cells and the first
+  row after the current data. Text starting with `=` stays literal.
+  Column widths, frozen rows and sorting are untouched.
+- `HUMAN_COLUMNS` are `group, order, status, notes`. Reports never write them.
+  Automatic fills default to `FILL_COLUMNS` (`title, description, published`).
+  Discovery and fill inputs
+  require `page` and default a missing `lang` column to an empty string.
+- `STATUS_VALUES` are blank (include), `hide` and `old`. Comparisons ignore case
+  and surrounding whitespace. The ledger retains the original spelling and spacing. Invalid
+  status or nonnumeric, nonblank order raises `PageLedgerError` with the sheet row.
+  Order is read as displayed, so thousands separators (`1,000`) are accepted.
+- Cells written by reports are `RAW` text: a filled `published` such as
+  `2026-01-05` is a string cell, not a date cell, and numbers are text.
+  Existing cells keep whatever type and format a person gave them. A view
+  produced by `page_ledger_view` and saved through the ordinary sheet save
+  is interpreted by that save (dates become date cells, text starting with
+  `=` becomes a formula).
+- Both report helpers sort by ascending numeric order, then ledger position,
+  with blank orders last. A view with `lang_order=["JP", "EN"]` sorts within
+  each language and places remaining languages together at the end.
+- Without `lang_col`, matching uses page alone and raises `PageLedgerError` if
+  a page has multiple languages. Repeated observations keep input order.
+  Existing report columns keep their names. Prefix each conflicting output
+  with `ledger_` until unique (e.g. `ledger_title`, `ledger_unlisted`).
+  Unknown pages follow all listed rows with blank metadata by default.
+  Use `unlisted="drop"` to omit them or `"error"` to raise `PageLedgerError`.
+- `ExecutionTracker.save_page_ledger(mg, gs_url=..., ledger=..., original=...)`
+  respects the tracker's write switch and records `appended_rows` and
+  `filled_cells` in the `page_ledger` event note after a successful save.
+
 ### Docs Table Helpers (`megaton_lib.docs_sites`)
 
 | Function | Description |

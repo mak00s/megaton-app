@@ -15,6 +15,7 @@ from pathlib import Path
 import pandas as pd
 import pytz
 
+from .page_ledger import _save_changes as _save_ledger_changes
 from .report_run_summary import github_run_url
 from .sheets import (
     duplicate_sheet_into,
@@ -392,6 +393,30 @@ class ExecutionTracker:
                 note=note or (f"sort_by={sort_by}" if sort_by else ""),
             )
         return saved
+
+    def save_page_ledger(
+        self,
+        mg,
+        *,
+        gs_url: str,
+        ledger: pd.DataFrame,
+        sheet_name: str = "pages",
+        original: pd.DataFrame,
+        note: str = "",
+    ) -> bool:
+        """Record the number of appended rows and filled cells."""
+        if self._skip_if_disabled(gs_url, sheet_name):
+            return False
+        added, filled = _save_ledger_changes(
+            mg, sheet_url=gs_url, sheet_name=sheet_name, ledger=ledger, original=original
+        )
+        if not (added or filled):
+            return False
+        counts = f"appended_rows={added} filled_cells={filled}"
+        self.record_sheet_event(
+            gs_url, sheet_name, "page_ledger", df=ledger, note=f"{counts} {note}".rstrip()
+        )
+        return True
 
     def duplicate_sheet(
         self,

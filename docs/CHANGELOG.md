@@ -4,6 +4,12 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Add `megaton_lib.page_ledger` for shared page metadata, manual report ordering
+  and language-specific views. Reports read displayed strings and never
+  rewrite cells entered by people. Saves require the original snapshot,
+  recheck the sheet and write only appended rows and empty cells using
+  `RAW`. Use `create_page_ledger` to initialize a missing or empty sheet.
+
 - Open a public issue for the repository owner when the keyed hygiene scan job
   on `main` does not succeed. The issue contains run metadata only.
 - Run keyed CI only after pushes to `main`. Its result job succeeds only when
