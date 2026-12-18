@@ -732,7 +732,13 @@ python scripts/check_pending_verifications.py ...
 
 Use this when validation flows register Adobe Analytics follow-up checks and you need to inspect or complete the shared pending-task store.
 
-Saves replace the JSON file atomically. On systems with `fcntl`, additions and completions
+Automatic checks keep `partial` and `incomplete` tasks pending and set `due_at` to
+the next AA reflection time after each check. Use `--all` to see them immediately.
+They appear in the default overdue list once the new deadline has passed.
+The CLI shows the previous result and check count when both are available.
+Manual completion by ID (`--complete`) closes the task for any result and preserves the count.
+
+Saves replace the JSON file atomically. On systems with `fcntl`, additions and updates
 lock the adjacent `<filename>.lock` file from read through replacement. Leave this file in place.
 
 | Option | Description |
@@ -1529,9 +1535,17 @@ Notes:
 | `is_capy_answered(page)` | Return whether CAPY has written a non-empty answer token |
 | `wait_for_capy_answer(page, ...)` | Poll until CAPY writes an answer token |
 | `solve_capy_puzzle(page, ...)` | Center, validate, and solve a visible CAPY drag puzzle; returns `CapySolveResult` with drag and answer-token details |
-| `finalize_followup_verification(...)` | Attach follow-up metadata, save the verification JSON, and complete the matching pending task |
+| `finalize_followup_verification(...)` | Attach follow-up metadata, save the verification JSON, and record the matching task's result |
 
 Notes:
+- `mark_verification_task_completed_by_file()` and `finalize_followup_verification()`
+  accept `recheck_results=("partial", "incomplete")`. Each check of a pending task
+  records `result` and `last_checked_at` and increments `check_count` (starting at 1).
+  Results in the tuple leave it pending without `completed_at` and reschedule it
+  with `next_aa_reflection_time()`. Other results, including `fail` and `mismatch`,
+  complete it. Pass `recheck_results=()` to complete every result.
+  No migration is needed. A later `pass` can still update an already completed
+  `partial` task.
 - Playwright page wrappers default to `stealth=True`: they use a real Chrome
   user-agent, disable Chromium automation blink features, and hide
   `navigator.webdriver` so Adobe Analytics validation traffic is not dropped

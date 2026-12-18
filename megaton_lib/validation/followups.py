@@ -268,8 +268,9 @@ def mark_verification_task_completed_by_file(
     notes: str = "",
     now: datetime | None = None,
     extra_updates: dict[str, Any] | None = None,
+    recheck_results: tuple[str, ...] = ("partial", "incomplete"),
 ) -> dict[str, Any] | None:
-    """Mark the pending task for a verification file as completed."""
+    """Record a file check and reschedule pending tasks with a recheck result."""
     with _store_lock(pending_file):
         data = load_pending_verification_store(pending_file)
         matched_completed_partial: dict[str, Any] | None = None
@@ -278,29 +279,31 @@ def mark_verification_task_completed_by_file(
                 continue
             if verification_type and str(task.get("verification_type", "")).strip() != verification_type:
                 continue
-            if task.get("status") != "pending":
-                if result == "pass" and task.get("result") == "partial":
-                    matched_completed_partial = task
-                continue
+            if task.get("status") == "pending":
+                break
+            if result == "pass" and task.get("result") == "partial":
+                matched_completed_partial = task
+        else:
+            # Older stores may already have closed a partial result.
+            if matched_completed_partial is None:
+                return None
+            task = matched_completed_partial
+
+        checked_at = now or datetime.now(JST)
+        task["result"] = result
+        task["last_checked_at"] = checked_at.isoformat()
+        task["check_count"] = task.get("check_count", 0) + 1
+        if task.get("status") == "pending" and result in recheck_results:
+            task["due_at"] = next_aa_reflection_time(checked_at).isoformat()
+        else:
             task["status"] = "completed"
-            task["completed_at"] = (now or datetime.now(JST)).isoformat()
-            task["result"] = result
-            if notes:
-                task["notes"] = notes
-            if extra_updates:
-                task.update(extra_updates)
-            save_pending_verification_store(pending_file, data)
-            return task
-        if matched_completed_partial is not None:
-            matched_completed_partial["completed_at"] = (now or datetime.now(JST)).isoformat()
-            matched_completed_partial["result"] = result
-            if notes:
-                matched_completed_partial["notes"] = notes
-            if extra_updates:
-                matched_completed_partial.update(extra_updates)
-            save_pending_verification_store(pending_file, data)
-            return matched_completed_partial
-        return None
+            task["completed_at"] = checked_at.isoformat()
+        if notes:
+            task["notes"] = notes
+        if extra_updates:
+            task.update(extra_updates)
+        save_pending_verification_store(pending_file, data)
+        return task
 
 
 def finalize_followup_verification(
@@ -314,8 +317,9 @@ def finalize_followup_verification(
     scenario: str,
     extra: dict[str, Any] | None = None,
     metadata_key: str = "aa_followup_metadata",
+    recheck_results: tuple[str, ...] = ("partial", "incomplete"),
 ) -> dict[str, Any] | None:
-    """Attach follow-up metadata, persist JSON, and complete the pending task."""
+    """Attach follow-up metadata, persist JSON, and record the task result."""
     path = Path(json_path)
     verification[metadata_key] = build_validation_run_metadata(
         execution_mode=str(verification.get("executionMode", "live")),
@@ -330,6 +334,7 @@ def finalize_followup_verification(
         str(path),
         verification_type=verification_type,
         result=result,
+        recheck_results=recheck_results,
     )
 
 
@@ -342,6 +347,8 @@ def format_pending_verification_task(task: dict[str, Any]) -> str:
         f"   {task['description']}",
         f"   期限: {task['due_at']}",
     ]
+    if task.get("result") and "check_count" in task:
+        lines.append(f"   前回の結果: {task['result']}（照合 {task['check_count']} 回）")
     for key in ("verification_type", "renkeiid", "transaction_id", "region", "page"):
         value = task.get(key)
         if value:

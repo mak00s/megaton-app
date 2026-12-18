@@ -4,8 +4,14 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- **Behavior change** — Automatic AA follow-up checks now keep `partial` and
+  `incomplete` tasks pending and move their deadline to the next AA reflection time. Pass
+  `recheck_results=()` to `mark_verification_task_completed_by_file()` or
+  `finalize_followup_verification()` to complete every result as before.
+  Existing stores are not rewritten or migrated.
+
 - Save pending AA verification tasks atomically and serialize concurrent additions
-  and completions on POSIX. Task behavior and the JSON format are unchanged.
+  and completions on POSIX.
 
 - Open a public issue for the repository owner when the keyed hygiene scan job
   on `main` does not succeed. The issue contains run metadata only.
