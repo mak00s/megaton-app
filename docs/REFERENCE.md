@@ -732,6 +732,9 @@ python scripts/check_pending_verifications.py ...
 
 Use this when validation flows register Adobe Analytics follow-up checks and you need to inspect or complete the shared pending-task store.
 
+Saves replace the JSON file atomically. On systems with `fcntl`, additions and completions
+lock the adjacent `<filename>.lock` file from read through replacement. Leave this file in place.
+
 | Option | Description |
 |---|---|
 | `--file` | Pending task JSON path (default: `validation/pending_aa_verifications.json`) |

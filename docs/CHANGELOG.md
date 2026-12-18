@@ -4,6 +4,9 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Save pending AA verification tasks atomically and serialize concurrent additions
+  and completions on POSIX. Task behavior and the JSON format are unchanged.
+
 - Open a public issue for the repository owner when the keyed hygiene scan job
   on `main` does not succeed. The issue contains run metadata only.
 - Run keyed CI only after pushes to `main`. Its result job succeeds only when
