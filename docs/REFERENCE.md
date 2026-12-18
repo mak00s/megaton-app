@@ -1349,13 +1349,33 @@ update). No Gmail or Box operations occur here.
 |----------|-------------|
 | `run_report_df(mg, dimensions, metrics, ...)` | Execute `mg.report.run()` and return `result.df` |
 | `merge_dataframes(frames, on, how="left", int_cols=None)` | Merge DataFrames in order, skipping `None`/empty frames |
-| `collect_site_frames(mg, sites_df, fetch_fn, ...)` | Loop site settings and collect non-empty per-site frames |
+| `collect_site_frames(mg, sites_df, *, fetch_fn, ...)` | Return a list of non-empty per-site frames and raise by default if every attempted site fails |
+| `collect_site_frames_with_outcome(mg, sites_df, *, fetch_fn, ...)` | Return the frames and a `SiteCollectionOutcome` using the same failure policies |
 | `report_data_or_empty(mg, expected_cols)` | Return `mg.report.data` with guaranteed columns/order |
 | `run_report_data_or_empty(mg, dimensions, metrics, expected_cols, ...)` | Run report and return `report.data` in stable schema |
 | `run_report_merge(mg, reports, on, how="outer", fillna_value=None)` | Run multiple report specs and merge by shared keys |
 | `build_filter(*parts)` | Build GA4 filter string from non-empty parts |
 | `to_datetime_col(df, col="date")` | Convert a date-like column to datetime |
 | `to_numeric_cols(df, cols, fillna=None, as_int=False)` | Convert selected columns to numeric |
+
+Both collectors print a warning for each failed property selection or fetch.
+They accept the keyword-only options `on_all_failed="raise"` and
+`on_partial_failure="warn"`. Set `on_all_failed="warn"` to return an empty
+list of frames on total failure, or `on_partial_failure="raise"` to raise on
+partial failure. A raised `SiteCollectionError` exposes the completed
+`SiteCollectionOutcome` through its `outcome` attribute.
+
+The outcome records `attempted`, `with_rows`, `empty`, `failed`, and `skipped`.
+The `failed` tuple holds `SiteFailure` records in site order, with `site`,
+`property_id`, `error_type`, and a message truncated to 200 characters when
+needed. Sites explicitly skipped or missing a property count toward `skipped`.
+
+| Outcome status | Meaning |
+|----------------|---------|
+| `ok` | Every attempted site succeeded, including results with an empty DataFrame or `None` |
+| `partial` | Some attempted sites failed and at least one succeeded |
+| `all_failed` | Every attempted site failed |
+| `no_sites` | No sites were attempted |
 
 ### GSC Helpers (`megaton_lib.gsc_utils`)
 

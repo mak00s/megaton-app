@@ -4,6 +4,13 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- **Behavior change** — `collect_site_frames()` raises `SiteCollectionError`
+  by default when every attempted site fails. Pass `on_all_failed="warn"`
+  to restore the previous warning and empty list behavior. Use
+  `collect_site_frames_with_outcome()` for per-site failure details and counts.
+  A blank property cell that pandas reads as `NaN` now counts as a missing
+  property and is skipped instead of being attempted and failing.
+
 - Open a public issue for the repository owner when the keyed hygiene scan job
   on `main` does not succeed. The issue contains run metadata only.
 - Run keyed CI only after pushes to `main`. Its result job succeeds only when

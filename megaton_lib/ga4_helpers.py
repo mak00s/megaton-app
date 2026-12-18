@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable
-from typing import Iterable
+from dataclasses import dataclass
+from typing import Iterable, Literal
 
 import pandas as pd
 
@@ -65,6 +66,51 @@ def merge_dataframes(
     return merged
 
 
+@dataclass(frozen=True)
+class SiteFailure:
+    """A failed property selection or fetch for one site."""
+
+    site: str
+    property_id: str
+    error_type: str
+    message: str
+
+
+@dataclass(frozen=True)
+class SiteCollectionOutcome:
+    """Counts and failure details for a site collection run."""
+
+    attempted: int
+    with_rows: int
+    empty: int
+    failed: tuple[SiteFailure, ...]
+    skipped: int
+
+    @property
+    def status(self) -> Literal["ok", "partial", "all_failed", "no_sites"]:
+        if self.attempted == 0:
+            return "no_sites"
+        if not self.failed:
+            return "ok"
+        if len(self.failed) == self.attempted:
+            return "all_failed"
+        return "partial"
+
+
+class SiteCollectionError(RuntimeError):
+    """Raised when a site collection outcome matches the configured raise policy."""
+
+    def __init__(self, outcome: SiteCollectionOutcome):
+        self.outcome = outcome
+        preview = ", ".join(
+            f"{failure.site} ({failure.error_type})" for failure in outcome.failed[:3]
+        )
+        super().__init__(
+            f"Site collection failed for {len(outcome.failed)} of "
+            f"{outcome.attempted} attempted sites: {preview}"
+        )
+
+
 def collect_site_frames(
     mg,
     sites_df: pd.DataFrame,
@@ -75,42 +121,97 @@ def collect_site_frames(
     skip_clinics: set[str] | None = None,
     warn_label: str = "ga4",
     warn_on_missing_property: bool = False,
+    on_all_failed: Literal["raise", "warn"] = "raise",
+    on_partial_failure: Literal["warn", "raise"] = "warn",
 ) -> list[pd.DataFrame]:
-    """Collect per-site DataFrames with shared GA4 property loop.
+    """Return non-empty site frames using the site collection failure policies."""
+    frames, _ = collect_site_frames_with_outcome(
+        mg,
+        sites_df,
+        fetch_fn=fetch_fn,
+        clinic_col=clinic_col,
+        property_col=property_col,
+        skip_clinics=skip_clinics,
+        warn_label=warn_label,
+        warn_on_missing_property=warn_on_missing_property,
+        on_all_failed=on_all_failed,
+        on_partial_failure=on_partial_failure,
+    )
+    return frames
+
+
+def collect_site_frames_with_outcome(
+    mg,
+    sites_df: pd.DataFrame,
+    *,
+    fetch_fn: Callable[[object, pd.Series, str, str], pd.DataFrame | None],
+    clinic_col: str = "clinic",
+    property_col: str = "ga4_property_id",
+    skip_clinics: set[str] | None = None,
+    warn_label: str = "ga4",
+    warn_on_missing_property: bool = False,
+    on_all_failed: Literal["raise", "warn"] = "raise",
+    on_partial_failure: Literal["warn", "raise"] = "warn",
+) -> tuple[list[pd.DataFrame], SiteCollectionOutcome]:
+    """Collect non-empty per-site frames and report the outcome.
 
     Args:
         mg: Megaton instance.
         sites_df: Site settings table.
-        fetch_fn: Callback called as ``fetch_fn(mg, site, clinic, ga4_id)``.
-        clinic_col: Clinic column name.
+        fetch_fn: Callback called as ``fetch_fn(mg, site_row, site_name, property_id)``.
+        clinic_col: Site name column.
         property_col: GA4 property ID column name.
-        skip_clinics: Clinic names to skip.
+        skip_clinics: Site names to skip.
         warn_label: Prefix for warning logs.
-        warn_on_missing_property: Print warning when GA4 property is empty.
+        warn_on_missing_property: Print a warning when the GA4 property is empty.
+        on_all_failed: Policy when every attempted site fails.
+        on_partial_failure: Policy when some attempted sites fail.
     """
+    if on_all_failed not in ("raise", "warn"):
+        raise ValueError("on_all_failed must be 'raise' or 'warn'")
+    if on_partial_failure not in ("warn", "raise"):
+        raise ValueError("on_partial_failure must be 'warn' or 'raise'")
+
     frames: list[pd.DataFrame] = []
+    failures: list[SiteFailure] = []
+    attempted = empty = skipped = 0
     skip = set(skip_clinics or set())
 
     for _, site in sites_df.iterrows():
         clinic = str(site.get(clinic_col, "") or "").strip()
         if clinic in skip:
+            skipped += 1
             continue
 
-        ga4_id = str(site.get(property_col, "") or "").strip()
+        property_value = site.get(property_col, "")
+        ga4_id = "" if pd.isna(property_value) else str(property_value or "").strip()
         if not ga4_id:
+            skipped += 1
             if warn_on_missing_property:
                 print(f"[warn] skip clinic={clinic}: {property_col} missing")
             continue
 
+        attempted += 1
         try:
             mg.use_property(ga4_id, refresh_metadata=False)
             df = fetch_fn(mg, site, clinic, ga4_id)
             if isinstance(df, pd.DataFrame) and not df.empty:
                 frames.append(df)
+            else:
+                empty += 1
         except Exception as exc:
-            print(f"[warn] {warn_label} clinic failed: {clinic} ({ga4_id}) {exc}")
+            message = str(exc)
+            print(f"[warn] {warn_label} clinic failed: {clinic} ({ga4_id}) {message}")
+            if len(message) > 200:
+                message = message[:197] + "..."
+            failures.append(SiteFailure(clinic, ga4_id, type(exc).__name__, message))
 
-    return frames
+    outcome = SiteCollectionOutcome(attempted, len(frames), empty, tuple(failures), skipped)
+    if (outcome.status == "all_failed" and on_all_failed == "raise") or (
+        outcome.status == "partial" and on_partial_failure == "raise"
+    ):
+        raise SiteCollectionError(outcome)
+    return frames, outcome
 
 
 def fetch_named_clinic_report_data_or_empty(
