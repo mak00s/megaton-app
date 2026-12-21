@@ -67,7 +67,9 @@ def create_parser():
             sub.add_argument("--body-output-dir", type=Path, help="New private directory for message bodies")
         if name == "attachment":
             selector = sub.add_mutually_exclusive_group(required=True)
-            selector.add_argument("--attachment-id")
+            selector.add_argument("--part-id", help="Gmail MIME part ID from message or thread (recommended)")
+            selector.add_argument("--index", type=int, help="Zero-based index in this message's attachment list")
+            selector.add_argument("--attachment-id", help="Legacy ID that can change between calls")
             selector.add_argument("--filename")
             sub.add_argument("--output", type=Path, required=True, help="New file only, mode 0600")
         if name in ("get", "update", "verify"):
@@ -155,7 +157,8 @@ def _read(client, args):
     view = client.message_view(args.message_id)
     row = view.summary()
     if args.command == "attachment":
-        part = view.select_attachment(attachment_id=args.attachment_id, filename=args.filename)
+        part = view.select_attachment(part_id=args.part_id, index=args.index,
+                                      attachment_id=args.attachment_id, filename=args.filename)
         data = client.part_bytes(view, part)
         _write_private(args.output, data)
         row.update(output=str(args.output), size=len(data), sha256=hashlib.sha256(data).hexdigest())

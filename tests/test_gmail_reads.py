@@ -3,7 +3,9 @@ import base64
 import hashlib
 import json
 import stat
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -24,6 +26,7 @@ def part(mime, data, filename=""):
 
 @pytest.fixture
 def mailbox(monkeypatch, tmp_path):
+    monkeypatch.setenv("MEGATON_MACHINE", "example")
     account = "reader@example.com"
     monkeypatch.setenv("GMAIL_DRAFT_EXPECTED_EMAIL", account)
     monkeypatch.setenv("MEGATON_GMAIL_AUDIT_LOG", str(tmp_path / "private" / "log"))
@@ -42,8 +45,8 @@ def mailbox(monkeypatch, tmp_path):
                "mimeType": "multipart/mixed",
                "parts": [{"mimeType": "multipart/alternative",
                           "parts": [part("text/plain", b"private-body"), part("text/html", b"<b>private-body</b>")]},
-                         part("text/plain", b"private-file", "../report.txt"),
-                         {"mimeType": "application/pdf", "filename": "report.pdf",
+                         dict(part("text/plain", b"private-file", "../report.txt"), partId="0.1"),
+                         {"partId": "1", "mimeType": "application/pdf", "filename": "report.pdf",
                           "body": {"attachmentId": "a1", "size": 4}}]}}
     messages = users.messages.return_value
     messages.get.return_value.execute.return_value = msg
@@ -110,6 +113,8 @@ def test_thread(run, tmp_path):
     args = ["thread", "--thread-id", "t1"]
     result, _ = run(*args)
     assert [row["message_id"] for row in result["items"]] == ["m1", "m2"]
+    for row in result["items"]:
+        assert [(a["part_id"], a["index"]) for a in row["attachments"]] == [("0.1", 0), ("1", 1)]
     assert not directory.exists()
     run(*args, "--body-output-dir", directory)
     run(*args, "--body-output-dir", directory, code=1)
@@ -120,6 +125,8 @@ def test_thread(run, tmp_path):
 
 
 @pytest.mark.parametrize("flag,value,data", [("--attachment-id", "a1", b"data"),
+                                             ("--part-id", "0.1", b"private-file"),
+                                             ("--index", "0", b"private-file"),
                                              ("--filename", "../report.txt", b"private-file")])
 def test_attachment(run, tmp_path, flag, value, data):
     out = tmp_path / "chosen"
@@ -128,6 +135,41 @@ def test_attachment(run, tmp_path, flag, value, data):
     assert result["size"] == len(data) and result["sha256"] == hashlib.sha256(data).hexdigest()
     assert out.read_bytes() == data and stat.S_IMODE(out.stat().st_mode) == 0o600
     run(*args, code=1)
+
+
+@pytest.mark.parametrize("key", ["part_id", "index", "filename", "attachment_id"])
+def test_attachment_id_changes_between_calls(run, mailbox, tmp_path, key):
+    users, first = mailbox
+    second = deepcopy(first)
+    second["payload"]["parts"][2]["body"]["attachmentId"] = "a2"
+    messages = users.messages.return_value
+    messages.get.return_value.execute.side_effect = [first, second]
+    result, _ = run("message", "--message-id", "m1")
+    item = result["attachments"][1]
+    assert item["part_id"] == "1" and item["index"] == 1 and item["attachment_id"] == "a1"
+    output = tmp_path / "chosen"
+    stale = key == "attachment_id"
+    result, _ = run("attachment", "--message-id", "m1", "--" + key.replace("_", "-"), item[key],
+                    "--output", output, code=1 if stale else 0)
+    download = messages.attachments.return_value.get
+    if stale:
+        assert result["errors"] == ["AttachmentSelectionError"]
+        assert all(s in result["next_action"] for s in ("attachment_id", "--part-id", "--filename"))
+        download.assert_not_called()
+        assert not output.exists()
+    else:
+        download.assert_called_once_with(userId="me", messageId="m1", id="a2")
+        assert output.read_bytes() == b"data"
+
+
+def test_attachment_selector_validation(run, mailbox, tmp_path):
+    args = ["attachment", "--message-id", "m1", "--output", tmp_path / "chosen"]
+    for selectors in ([], ["--part-id", "1", "--index", "1"]):
+        with pytest.raises(SystemExit):
+            cli.create_parser().parse_args([*map(str, args), *selectors])
+    for index in (-1, 2):
+        run(*args, "--index", index, code=1)
+    assert not (tmp_path / "chosen").exists()
 
 
 def test_duplicate_filename(run, mailbox, tmp_path):
@@ -174,11 +216,41 @@ def test_audit(run, tmp_path):
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     record = json.loads(path.read_text())
-    assert record["hostname"] and datetime.fromisoformat(record["timestamp"]).tzinfo
+    assert record["hostname"] == "example" and datetime.fromisoformat(record["timestamp"]).tzinfo
     assert record["operation"] == "message" and record["account"] == "reader@example.com"
     assert record["caller"] == "example" and record["result"] == "ok" and not record["apply"]
     assert record["message_id"] == "m1" and record["thread_id"] == "t1" and record["exception"] is None
     assert "private-" not in path.read_text()
+
+
+@pytest.mark.parametrize("platform,override,answers,expected", [
+    ("darwin", "override", [], "override"),
+    ("darwin", None, ["local-example\n"], "local-example"),
+    ("darwin", None, [subprocess.CalledProcessError(1, "scutil"), "Example Name\n"], "Example Name"),
+    ("darwin", None, [subprocess.TimeoutExpired("scutil", 1), ""], "fallback"),
+    ("linux", None, [], "fallback"),
+])
+def test_audit_machine_name(run, tmp_path, monkeypatch, platform, override, answers, expected):
+    monkeypatch.setattr(gmail_audit.sys, "platform", platform)
+    monkeypatch.setattr(gmail_audit.socket, "gethostname", lambda: "fallback")
+    if override:
+        monkeypatch.setenv("MEGATON_MACHINE", override)
+    else:
+        monkeypatch.delenv("MEGATON_MACHINE")
+    scutil = MagicMock(side_effect=[a if isinstance(a, Exception) else MagicMock(stdout=a) for a in answers])
+    monkeypatch.setattr(gmail_audit.subprocess, "run", scutil)
+    gmail_audit._system_hostname.cache_clear()
+    try:
+        for _ in range(2):
+            run("message", "--message-id", "m1")
+        log = (tmp_path / "private/log").read_text().splitlines()
+        assert [json.loads(line)["hostname"] for line in log] == [expected, expected]
+        assert scutil.call_count == len(answers)
+        for call, key in zip(scutil.call_args_list, ("LocalHostName", "ComputerName")):
+            assert call.args == (["/usr/sbin/scutil", "--get", key],)
+            assert call.kwargs["check"] and 0 < call.kwargs["timeout"] <= 2
+    finally:
+        gmail_audit._system_hostname.cache_clear()
 
 
 def test_unavailable_log(run, mailbox, tmp_path, monkeypatch):
