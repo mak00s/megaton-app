@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 from .gmail_audit import AuditError, audit, audit_details
-from .service_guard import Operation, ServiceGuard, WriteOutcomeUnknown
+from .service_guard import NO_READBACK, Operation, ServiceGuard, WriteOutcomeUnknown
 from .cli_help import build_parser, MegatonHelpFormatter
 
 
@@ -317,11 +317,12 @@ def _run(args):
 
     try:
         return GUARD.run_write(args.command, account=account, apply=args.apply, preview=lambda: preview,
-                               write=save, details=audit_details(args, preview), record_result=False)
+                               write=save, readback=NO_READBACK, details=audit_details(args, preview),
+                               record_result=False)
     except WriteOutcomeUnknown as exc:
         # save_draft already returns structured write/readback failures. Keep
         # preflight exceptions in the CLI's existing error and audit contract.
-        raise exc.__cause__ from None
+        raise exc.original from None
 
 
 def main(argv=None) -> int:

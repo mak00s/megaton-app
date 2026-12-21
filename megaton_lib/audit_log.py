@@ -68,8 +68,12 @@ def audit_path(service: str) -> Path | None:
     key = service.upper().replace("-", "_")
     location = os.getenv(f"MEGATON_{key}_AUDIT_LOG")
     if location is not None:
+        if not location.strip():
+            raise ValueError(f"MEGATON_{key}_AUDIT_LOG cannot be blank")
         return None if location == "off" else Path(location).expanduser()
     directory = os.getenv("MEGATON_AUDIT_DIR", "~/.local/state/megaton")
+    if not directory.strip():
+        raise ValueError("MEGATON_AUDIT_DIR cannot be blank")
     if directory == "off":
         return None
     return Path(directory).expanduser() / f"{service}-audit.jsonl"

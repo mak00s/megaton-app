@@ -38,6 +38,20 @@ def test_path_precedence_and_disable(tmp_path, monkeypatch):
     assert audit_path("gmail") == override
 
 
+@pytest.mark.parametrize("key", ["MEGATON_AUDIT_DIR", "MEGATON_SAMPLE_AUDIT_LOG"])
+@pytest.mark.parametrize("value", ["", "  \t "])
+def test_blank_path_never_writes_in_current_directory(tmp_path, monkeypatch, capsys, key, value):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError, match=key):
+        audit_path("sample")
+    with pytest.raises(AuditError):
+        record()
+    record(phase="result")
+    assert capsys.readouterr().err == "Warning: Sample audit log unavailable\n"
+    assert not list(tmp_path.iterdir())
+
+
 def test_gmail_default_and_exports(tmp_path, monkeypatch):
     monkeypatch.delenv("MEGATON_AUDIT_DIR")
     assert audit_path("gmail") == tmp_path / ".local/state/megaton/gmail-audit.jsonl"
