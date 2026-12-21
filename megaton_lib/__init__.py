@@ -57,6 +57,9 @@ Reporting & delivery:
     report_validation: ExecutionTracker for report runs + sheet caching
     report_work_log  : preview-first monthly work-log append with private receipts
     csv_validation   : validate generated import CSVs against source DataFrames
+    audit_log        : private JSONL audit records for service adapters
+    service_guard    : declared operations, account checks and one-shot writes
+    google_write     : Google API transport for one-shot writes
     report_gmail_draft: build Gmail drafts from execution summaries
     gmail_client     : user-OAuth message reads and draft-only reply/update/verification
     gmail_audit      : private Gmail CLI operation records

@@ -4,6 +4,10 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Share operation checks, private audit logging and one-shot Google API
+  writes across service adapters. Gmail audit records now include `service`.
+  Set `MEGATON_AUDIT_DIR` to choose a shared audit directory.
+
 - Select Gmail attachments by stable MIME part ID or zero-based index.
   Add `Re: ` to new replies unless already present, and prefer `MEGATON_MACHINE`
   or the local macOS name for the audit log hostname.

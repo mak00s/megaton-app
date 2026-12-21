@@ -570,6 +570,16 @@ Googleの[desktop Picker手順](https://developers.google.com/workspace/drive/pi
 upload結果不明はfileIdが分からない場合もある。Receiptのplan_digest/operation_idとDrive上の
 appPropertiesを管理者が確認する。cleanup失敗は `ok=false`。共有ポリシーにより公開不可なら停止。
 
+### Service audit logs
+
+[Service Guard](service-guard.md) records one JSON object per line, including
+`service` and `operation`. The default path is
+`~/.local/state/megaton/<service>-audit.jsonl`. Set `MEGATON_AUDIT_DIR` to
+choose another private directory. `MEGATON_<SERVICE>_AUDIT_LOG` takes precedence
+and selects a file. Service names match `[a-z][a-z0-9_-]*`. Uppercase the
+name and replace hyphens with underscores for the environment variable.
+The literal value `off` disables logging at the selected level.
+
 ### Gmail Draft Helpers
 
 `megaton_lib.gmail_client` は Gmail API の薄い共通 wrapper。
@@ -734,8 +744,8 @@ Gmail の `#all/<ID>` を使用し、下書き編集画面を直接開く保証�
 
 #### Gmail CLI の監査ログ
 
-既定は `~/.local/state/megaton/gmail-audit.jsonl`。`MEGATON_GMAIL_AUDIT_LOG` で変更し、
-値が `off` のときだけ無効。専用ディレクトリ（0700）とファイル（0600）を使用し、
+既定は `~/.local/state/megaton/gmail-audit.jsonl`。`MEGATON_GMAIL_AUDIT_LOG` は共通の `MEGATON_AUDIT_DIR` より優先する。
+各行に `service="gmail"` を記録する。専用ディレクトリ（0700）とファイル（0600）を使用し、
 既存の公開範囲が広い場合は拒否する。追記は O_APPEND と排他ロックを使用する。
 日時、ホスト、呼び出し元（`MEGATON_CALLER` または cwd）、操作、アカウント、apply、
 各 ID、件名、宛先、検索式、結果、例外型、件数を記録する。一覧は行ごとのメタデータも含む。

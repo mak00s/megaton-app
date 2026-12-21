@@ -12,11 +12,19 @@ from pathlib import Path
 
 from urllib.parse import quote, urlencode
 
-from .gmail_audit import AuditError, audit
+from .gmail_audit import AuditError, audit, audit_details
+from .service_guard import Operation, ServiceGuard, WriteOutcomeUnknown
 from .cli_help import build_parser, MegatonHelpFormatter
 
 
 READ_COMMANDS = ("search", "message", "thread", "attachment", "drafts", "labels")
+OPERATIONS = (
+    *(Operation(name, "read") for name in (*READ_COMMANDS, "get", "verify")),
+    *(Operation(name, "write", ("create",)) for name in ("create", "reply", "forward")),
+    Operation("update", "write", ("update",)),
+    Operation("label", "write", ("label",)),
+)
+GUARD = ServiceGuard("gmail", OPERATIONS)
 
 
 def create_parser():
@@ -34,7 +42,7 @@ def create_parser():
     )
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("create", "reply", "get", "update", "verify", "forward", "label", *READ_COMMANDS):
-        sub = commands.add_parser(name, formatter_class=MegatonHelpFormatter, allow_abbrev=name in READ_COMMANDS or name in ("get", "verify"))
+        sub = commands.add_parser(name, formatter_class=MegatonHelpFormatter, allow_abbrev=not GUARD.is_write(name))
         sub.add_argument("--account", help="Credential-store user (alias or email); replaces GMAIL_DRAFT_TOKEN_PATH")
         sub.add_argument("--expected-email", default=os.getenv("GMAIL_DRAFT_EXPECTED_EMAIL", ""),
                          help="Required OAuth mailbox identity; mismatches stop before writing")
@@ -115,6 +123,8 @@ def create_parser():
             recipients.add_argument("--sender-only", dest="reply_all", action="store_false",
                                     help="Reply only to Reply-To (or From); do not inherit original To/CC")
             sub.add_argument("--self-alias", action="append", default=[], help="Additional own address to exclude; repeatable")
+    if set(commands.choices) != {op.name for op in OPERATIONS}:
+        raise RuntimeError("Gmail commands and operation declarations differ")
     return parser
 
 
@@ -245,7 +255,8 @@ def _run(args):
         plan = client.change_labels(
             expected_email=account, message_id=args.message_id, thread_id=args.thread_id,
             add=args.add, remove=args.remove, archive=args.archive, unarchive=args.unarchive,
-            apply=args.apply, before_write=lambda row: audit(args, {**base, **row}, before_write=True))
+            apply=GUARD.is_write(args.command) and args.apply,
+            before_write=lambda row: audit(args, {**base, **row}, before_write=True))
         result = {**base, **plan}
         result["undo_commands"] = _undo_commands(args, result)
         return result
@@ -295,14 +306,22 @@ def _run(args):
         base["warnings"] = ["expected_signature_missing"]
     else:
         base["signature_check"] = "ok"
-    if not args.apply:
-        return {**base, **content.summary()}
-    audit(args, {**base, **content.summary()}, before_write=True)
-    print("gmail-draft: writing once, then reading back for verification", file=sys.stderr)
-    result = client.save_draft(content, expected_email=account,
-                               draft_id=args.draft_id if args.command == "update" else None,
-                               expected_fingerprint=args.expected_fingerprint if args.command == "update" else None)
-    return {**base, **result, "action": args.command}
+    preview = {**base, **content.summary()}
+
+    def save():
+        print("gmail-draft: writing once, then reading back for verification", file=sys.stderr)
+        result = client.save_draft(content, expected_email=account,
+                                   draft_id=args.draft_id if args.command == "update" else None,
+                                   expected_fingerprint=args.expected_fingerprint if args.command == "update" else None)
+        return {**base, **result, "action": args.command}
+
+    try:
+        return GUARD.run_write(args.command, account=account, apply=args.apply, preview=lambda: preview,
+                               write=save, details=audit_details(args, preview), record_result=False)
+    except WriteOutcomeUnknown as exc:
+        # save_draft already returns structured write/readback failures. Keep
+        # preflight exceptions in the CLI's existing error and audit contract.
+        raise exc.__cause__ from None
 
 
 def main(argv=None) -> int:
