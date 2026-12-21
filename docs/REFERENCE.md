@@ -667,7 +667,9 @@ forward --message-id m1 --to reader@example.com --body-html-file note.html --no-
 ```
 
 - 本文は UTF-8 の `--body-file` と `--body-html-file` のどちらか一方。HTML から update と同じ方法で text/plain を作る。create と reply は本文必須。forward の添え書きは省略できる。
-- reply の `--quote` は元の日時と From に続けて本文を引用する。日時行は `--quote-locale ja|en`（既定 ja）。plain では各行に `> ` を付け、HTML では `div.gmail_quote` 内の `blockquote.gmail_quote` に元の HTML またはエスケープした plain を入れる。引用・転送時は HTML 内の CID 参照を外し、該当画像を代替テキストに置換する。返信に元の添付は付けない。
+- reply の `--quote` は元の日時と From に続けて本文を引用する。日時行は `--quote-locale ja|en`（既定 ja）。plain では各行に `> ` を付け、HTML では `div.gmail_quote` 内の `blockquote.gmail_quote` に元の HTML またはエスケープした plain を入れる。返信に元の添付は付けない。
+- 引用・転送では、元メールの HTML を許可した要素・属性だけで再構築する。スクリプト、スタイル、埋め込み要素、フォーム、イベント属性、危険な URL は除く。CID 画像は代替テキストに置き換える。
+- 外部画像の HTTP / HTTPS 参照は残す。CLI は画像を取得しないが、下書きを開いたときに外部へ通信する場合がある。
 - forward は `--message-id` と新しい `--to` が必須。返信用ヘッダーやスレッド ID を付けず、既存の Fwd: を重ねない。転送見出しに元の From、Date、Subject、To、Cc と本文を含むため、転送先への開示範囲を確認する。元のファイルとインライン画像は通常添付として引き継ぐ。`--no-attachments` で元の添付を外せる。`--attach` で指定した追加分は残る。複合 MIME の添付など安全に複製できないものは停止する。
 - create、reply、update、forward は `--expect-signature` のいずれかの文字列を、引用を除く末尾の空行以外の 5 行で探す。指定がなければ `MEGATON_GMAIL_SIGNATURE` を使う。結果の `signature_check` は両方未設定なら `not_configured`（確認なし）、見つかれば `ok`、見つからなければ `missing`。`missing` の場合だけ `warnings` に `expected_signature_missing` を返し、処理は続ける。既存本文の引用判定には Gmail の引用クラス、blockquote、行頭の引用記号や見出しを使う。
 
@@ -683,7 +685,7 @@ label --thread-id t1 --remove Label_1 --archive
 - `label` はプレビューも含め `gmail.modify` が必要。Gmail v1 の `users.messages.modify` と `users.threads.modify` はこの権限または既存の `https://mail.google.com/` に限られる。gmail.labels、gmail.readonly、gmail.compose の組み合わせでは変更できない。権限が不足しても再同意や追加は行わない。
 - 対象は `--message-id` か `--thread-id` の一方。`--add` / `--remove` は繰り返し可能。既存ユーザーラベルの名前または ID と STARRED、UNREAD、IMPORTANT に限る。未登録・曖昧な指定・追加と解除の競合は拒否する。ラベルは作成しない。
 - `--star` / `--unstar` は STARRED の追加・解除、`--read` / `--unread` は UNREAD の解除・追加。INBOX は `--archive` / `--unarchive` による解除・追加のみ。TRASH、SPAM、DRAFT、SENT など、ほかのシステムラベルは変更不可。
-- `before` はメッセージ別の現在値、`add` / `remove` は要求した ID、`changes` は元の状態との差分。`--apply` は一度だけ変更し、`after` を取得して全メッセージを検証する。対象構成が変わった場合も検証失敗とする。結果不明や検証失敗では再実行せず現状を確認する。
+- `before` はメッセージ別の現在値、`add` / `remove` は要求した ID、`changes` は元の状態との差分。`--apply` は一度だけ変更し、`after` を取得して全メッセージを検証する。対象構成や指定外のラベルが変わった場合も検証失敗とする。`label_differences` にメッセージごとに予定外の追加（`added`）と解除（`removed`）のラベル名を返す。結果不明や検証失敗では再実行せず現状を確認する。
 - `undo_commands` は変更前の状態に戻すためのメッセージ別プレビュー。すでに希望の状態だったラベルは含めない。現在の状態と差分を確認してから必要なコマンドにだけ `--apply` を付ける。同時編集を防ぐロックはない。
 
 #### Gmail の検索と取得
@@ -706,6 +708,7 @@ search と drafts は 1 ページずつ取得する。`--max` は 1〜100（既�
 新しい取得コマンドのヘッダーは Gmail が返した文字列。添付は filename、mime_type、size、attachment_id
 （埋め込みデータなら null）。保存先に添付名を使わない。`has_body` と `body_length` は添付を除いた
 plain/html パートの有無と合計バイト数。`body_parts` に形式別のサイズを返す。
+引用・転送と message、thread、get の本文保存には、ファイル名がなく Content-Disposition が未指定または inline の text/plain・text/html だけを使う。ファイル名付きの inline テキストは添付として扱う。
 本文は既定では保存せず、端末にも出さない。message は `--body-output`、thread は
 `--body-output-dir` 指定時に plain 優先で HTML にフォールバックする。message は
 `--body-format plain|html` で形式を限定できる。本文・添付の保存はすべて新規ファイル（0600）限定。
@@ -751,7 +754,10 @@ CLIと保存後readbackでは `errors=["draft_not_active"]`、`verified=false`�
 検査は取得時点の状態であり、直後の送信を防ぐロックではない。
 `verify_draft_summary` は取得済みスナップショットの比較のみ。現在の状態の検証は
 `verify_draft` またはCLI `verify` で再取得する。
-書き込みタイムアウトも自動再試行しない。exit 0=要求した処理成功、1=処理/検証失敗、
+下書きの作成・更新とメッセージ・スレッドのラベル変更は、認証後に送信する HTTP リクエストを 1 回に制限する。
+書き込み専用の通信処理で httplib2 の切断時再送、リダイレクト、認証エラー後の再送を抑止し、googleapiclient の `num_retries=0` を指定する。読み取りの再試行設定は変えない。
+応答が届かなかった場合でも作成済みの可能性がある。`applied=null` なら `drafts` で作成状況を確認し、更新は `get`、ラベル変更は対象の現状を確認してから再操作を判断する。
+exit 0=要求した処理成功、1=処理/検証失敗、
 2=argparse引数エラー（JSON契約の対象外）。`verified=true`は送信や受信者への配送を意味しない。
 既存`create_draft()`は返却互換のため生のGmail応答のままで、自動再取得検証はしない。
 このAPIもFromとOAuthアカウントを照合するため、送信元エイリアスは未対応。

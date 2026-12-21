@@ -209,7 +209,7 @@ def _run(args):
     from .gmail_client import (
         GmailClient, GmailDraftContent, GmailValidationError, SCOPES_DETECT, SCOPES_DRAFT,
         SCOPES_METADATA, SCOPES_MODIFY, SCOPES_REPLY, credentials_from_authorized_user_file,
-        load_draft_credentials_from_env, signature_missing,
+        load_draft_credentials_from_env, mime_body, signature_missing,
     )
 
     token_path = None
@@ -251,7 +251,7 @@ def _run(args):
         result = {**base, **draft.summary()}
         if args.command == "get" and args.body_output:
             preference = (args.body_format,) if args.body_format else ("plain", "html")
-            body = draft.content.message.get_body(preferencelist=preference)
+            body = mime_body(draft.content.message, preference)
             if body is None:
                 raise GmailValidationError("No exportable text body")
             _write_private(args.body_output, body.get_content().encode("utf-8"))

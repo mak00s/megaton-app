@@ -314,3 +314,44 @@ def test_label_conflicts_and_audit_failure(run, label_users, tmp_path, monkeypat
     monkeypatch.setenv("MEGATON_GMAIL_AUDIT_LOG", str(tmp_path))
     run("label", "--message-id", "m1", "--star", "--apply", code=1)
     label_users.messages.return_value.modify.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["plain", "html"])
+def test_exports_exclude_named_inline_text(run, mailbox, tmp_path, kind):
+    _, msg = mailbox
+    pieces = [part("text/" + fmt, b"private-file", "file." + fmt) for fmt in ("plain", "html")]
+    for piece in pieces:
+        piece["headers"] = [{"name": "Content-Disposition", "value": "inline"}]
+    pieces.append(dict(part("text/html", b"private-file"),
+                       headers=[{"name": "Content-Disposition", "value": 'inline; filename="extra.html"'}]))
+    pieces.append(dict(part("text/plain", b"private-file"),
+                       headers=[{"name": "Content-Disposition", "value": "attachment"}]))
+    pieces.append(part("text/" + kind, b"private-body"))
+    msg["payload"]["parts"] = pieces
+    out = tmp_path / "body"
+    summary, _ = run("message", "--message-id", "m1", "--body-output", out)
+    assert out.read_bytes() == b"private-body" and len(summary["attachments"]) == 4
+    assert summary["attachments"][2]["filename"] == "extra.html"
+    directory = tmp_path / "thread"
+    run("thread", "--thread-id", "t1", "--body-output-dir", directory)
+    assert [p.read_bytes() for p in directory.iterdir()] == [b"private-body"] * 2
+
+
+@pytest.mark.parametrize("thread", [True, False])
+def test_unrequested_label_changes_fail_readback(run, label_users, thread):
+    before = {"id": "m1", "labelIds": ["Label_1"]}
+    after = {"id": "m1", "labelIds": ["STARRED", "UNREAD"]}
+    if thread:
+        resource = label_users.threads.return_value
+        target = ["--thread-id", "t1"]
+        before = {"id": "t1", "messages": [before, {"id": "m2", "labelIds": []}]}
+        after = {"id": "t1", "messages": [after, {"id": "m2", "labelIds": ["STARRED"]}]}
+    else:
+        resource = label_users.messages.return_value
+        target = ["--message-id", "m1"]
+    resource.get.return_value.execute.side_effect = [before, after]
+    result, _ = run("label", *target, "--star", "--apply", code=1)
+    assert result["applied"] and not result["verified"]
+    assert result["label_differences"] == {"m1": {"added": ["UNREAD"], "removed": ["Review"]}}
+    resource.modify.assert_called_once()
+    resource.modify.return_value.execute.assert_called_once_with(num_retries=0)

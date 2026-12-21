@@ -28,7 +28,8 @@ class Request:
     def __init__(self, callback):
         self.callback = callback
 
-    def execute(self):
+    def execute(self, *, num_retries=0):
+        assert num_retries == 0
         return self.callback()
 
 
@@ -1165,3 +1166,124 @@ def test_failed_update_does_not_link_previous_message(cli_setup, tmp_path, capsy
                      saved["fingerprint"], "--body-file", str(body), "--apply"]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["applied"] is None and result["draft_url_unverified"] is None
+
+
+@pytest.mark.parametrize("kind", ["plain", "html"])
+def test_inline_named_text_never_in_history_or_draft_body(cli_setup, tmp_path, capsys, kind):
+    client, service = cli_setup
+    source = service.source
+    source.set_content("Real body", subtype=kind)
+    source.make_mixed()
+    for subtype in ("html", "plain"):
+        source.add_attachment("Confidential file", subtype=subtype, disposition="inline",
+                              filename="file." + subtype)
+    source.add_attachment("Confidential file", subtype="plain", disposition="attachment")
+    source.set_payload(list(reversed(source.get_payload())))
+    reply = client.prepare_reply("src", expected_email=service.account, body_text="Answer", quote=True)
+    for content in [reply, *[
+            client.prepare_forward("src", expected_email=service.account, to=["reader@example.com"],
+                                   include_attachments=keep) for keep in (True, False)]]:
+        for fmt in ("plain", "html"):
+            body = content.message.get_body((fmt,)).get_content()
+            assert "Real body" in body and "Confidential file" not in body
+    assert len(client.prepare_forward("src", expected_email=service.account,
+                                      to=["reader@example.com"]).summary()["attachments"]) == 3
+    service.drafts_data["d1"] = {"id": "d1", "message": {
+        "id": "m1", "raw": raw(source), "labelIds": ["DRAFT"]}}
+    out = tmp_path / "body"
+    args = ["get", "--draft-id", "d1", "--body-output", str(out)]
+    assert cli.main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert len(result["attachments"]) == 3
+    assert out.read_text().strip() == "Real body"
+    other = tmp_path / "absent"
+    assert cli.main([*args[:-1], str(other), "--body-format", "html" if kind == "plain" else "plain"]) == 1
+    assert not other.exists()
+
+
+def test_safe_quoted_and_forwarded_html(setup):
+    client, service = setup
+    service.source.set_content(
+        '<head><meta http-equiv="refresh"><base href="https://example.com/"></head>'
+        '<style>@import "unsafe";</style><link rel="stylesheet" href="unsafe">'
+        '<p style="background:url(unsafe)" onCLICK="unsafe">Hello <b>there</b></p>'
+        '<script>unsafe</script><iframe src="unsafe">unsafe</iframe>'
+        '<object data="unsafe">unsafe</object><embed src="unsafe"><form>unsafe</form>'
+        '<a href="java&#x73;cript:unsafe">Link</a><a href="data:text/html,unsafe">Data</a>'
+        '<img src="cid:private" alt="Inline"><img src="https://example.com/image.png" '
+        'onerror="unsafe" srcset="unsafe"><a href="https://example.com/">Safe</a>', subtype="html")
+    for content in (client.prepare_reply("src", expected_email=service.account, body_text="Answer", quote=True),
+                    client.prepare_forward("src", expected_email=service.account, to=["reader@example.com"])):
+        body = content.message.get_body(("html",)).get_content()
+        assert "Hello <b>there</b>" in body and "Inline" in body
+        assert '<img src="https://example.com/image.png">' in body and 'href="https://example.com/"' in body
+        for value in ("unsafe", "cid:", "<script", "<style", "<iframe", "<object", "<embed", "<form",
+                      "<link", "<meta", "<base", "onclick", "onerror", "javascript:", "data:"):
+            assert value not in body.lower()
+
+
+@pytest.mark.parametrize("method,status", [("POST", None), ("PUT", None), ("POST", 401),
+                                            ("POST", 503), ("POST", 200)])
+def test_write_transport_never_replays(setup, monkeypatch, method, status):
+    import http.client
+    import httplib2
+    from google.auth.credentials import AnonymousCredentials
+    from google_auth_httplib2 import AuthorizedHttp
+    from googleapiclient.http import HttpRequest
+
+    client, service = setup
+    calls = []
+
+    class Response(dict):
+        def read(self):
+            return b"{}"
+
+    class Credentials(AnonymousCredentials):
+        def before_request(self, request, method, url, headers):
+            headers["x-example"] = "authenticated"
+
+        def refresh(self, request):
+            pytest.fail("Unexpected refresh after sending a write")
+
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            self.sock = None
+
+        def set_debuglevel(self, level):
+            pass
+
+        def connect(self):
+            self.sock = object()
+
+        def request(self, method, uri, body, headers):
+            assert headers["x-example"] == "authenticated"
+            calls.append(method)
+
+        def getresponse(self):
+            if status is None:
+                raise http.client.RemoteDisconnected("Private body")
+            return Response(status=str(status))
+
+        def close(self):
+            self.sock = None
+
+    monkeypatch.setitem(httplib2.SCHEME_TO_CONNECTION, "https", Connection)
+    auth = AuthorizedHttp(Credentials())
+    request = HttpRequest(auth, lambda *_: {}, "https://example.com/write", method=method, body="{}")
+    if status == 200:
+        assert module._execute_write(request) == {}
+        assert calls == ["POST"]
+        return
+    if method == "PUT":
+        previous = save(client)
+        monkeypatch.setattr(Resource, "update", lambda *a, **kw: request)
+        result = client.save_draft(new_content(), expected_email=service.account, draft_id=previous["draft_id"],
+                                   expected_fingerprint=previous["fingerprint"])
+    else:
+        monkeypatch.setattr(Resource, "create", lambda *a, **kw: request)
+        result = save(client)
+        assert "drafts" in result["next_action"]
+    assert calls == [method]
+    assert result["applied"] is None and "不明" in result["next_action"]
+    assert "Private body" not in json.dumps(result)
+    assert not auth.http.connections

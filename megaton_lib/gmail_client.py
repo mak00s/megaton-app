@@ -10,7 +10,7 @@ import os
 import re
 import tempfile
 import warnings
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from email import policy
 from email.headerregistry import HeaderRegistry
@@ -18,6 +18,7 @@ from email.message import EmailMessage
 from email.parser import BytesParser
 from email.utils import getaddresses, formataddr
 from html import escape, unescape
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 from urllib.parse import unquote
@@ -26,6 +27,7 @@ from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
+from googleapiclient.http import HttpRequest
 
 SCOPES_DETECT = ["https://www.googleapis.com/auth/gmail.readonly"]
 SCOPES_DRAFT = ["https://www.googleapis.com/auth/gmail.compose"]
@@ -349,25 +351,100 @@ def _plain_html(text):
     return "<br>".join(escape(line) for line in text.splitlines())
 
 
-def _source_bodies(message):
-    from bs4 import BeautifulSoup
+def _part_kind(mime, filename, disposition):
+    """Classify both parsed MIME and Gmail payloads before descending into parts."""
+    if filename or (disposition or "").strip().lower() not in ("", "inline"):
+        return "attachment"
+    if mime.startswith("multipart/"):
+        return "multipart"
+    if mime in ("text/plain", "text/html"):
+        return mime[5:]
+    return "attachment"
 
-    text = message.get_body(preferencelist=("plain",))
-    html = message.get_body(preferencelist=("html",))
+
+def _mime_parts(message):
+    kind = _part_kind(message.get_content_type(), message.get_filename(), message.get_content_disposition())
+    if kind == "multipart":
+        for child in message.iter_parts():
+            yield from _mime_parts(child)
+    else:
+        yield kind, message
+
+
+def mime_body(message, preference):
+    parts = list(_mime_parts(message))
+    return next((part for wanted in preference for kind, part in parts if kind == wanted), None)
+
+
+class _QuotedHTML(HTMLParser):
+    """Rebuild quoted fragments using a small set of inert HTML elements."""
+    blocked = {"head", "script", "style", "iframe", "object", "form", "svg", "math", "template"}
+    ignored = {"embed", "link", "meta", "base", "input"}
+    allowed = {
+        "a", "b", "blockquote", "br", "code", "del", "div", "em", "h1", "h2", "h3", "h4",
+        "h5", "h6", "hr", "i", "img", "li", "ol", "p", "pre", "s", "span", "strong",
+        "sub", "sup", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "u", "ul",
+    }
+    attributes = {"alt", "title", "dir", "lang", "width", "height", "colspan", "rowspan"}
+
+    def __init__(self):
+        super().__init__()
+        self.output = []
+        self.skip = []
+        self.open_tags = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.blocked:
+            self.skip.append(tag)
+        if self.skip or tag in self.ignored or tag not in self.allowed:
+            return
+        safe = {}
+        for key, value in attrs:
+            if not value or key.startswith("on"):
+                continue
+            if key in self.attributes:
+                safe[key] = value
+            elif tag == "a" and key == "href" and re.match(r"^(?:https?://|mailto:|tel:|#)", value, re.I):
+                safe[key] = value
+            elif tag == "img" and key == "src" and re.match(r"^https?://", value, re.I):
+                safe[key] = value
+        if tag == "img" and "src" not in safe:
+            self.output.append(escape(safe.get("alt", "")))
+            return
+        attributes = "".join(f' {k}="{escape(v)}"' for k, v in safe.items())
+        self.output.append(f"<{tag}{attributes}>")
+        if tag not in ("br", "hr", "img"):
+            self.open_tags.append(tag)
+
+    def handle_endtag(self, tag):
+        if self.skip:
+            if tag == self.skip[-1]:
+                self.skip.pop()
+        elif tag in self.open_tags:
+            while self.open_tags:
+                current = self.open_tags.pop()
+                self.output.append(f"</{current}>")
+                if current == tag:
+                    break
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.output.append(escape(data, quote=False))
+
+    def fragment(self):
+        self.close()
+        return "".join(self.output) + "".join(f"</{tag}>" for tag in reversed(self.open_tags))
+
+
+def _source_bodies(message):
+    text = mime_body(message, ("plain",))
+    html = mime_body(message, ("html",))
     plain = text.get_content().rstrip("\r\n") if text else ""
     if html is None:
         return plain, _plain_html(plain)
-    soup = BeautifulSoup(html.get_content(), "html.parser")
-    for tag in soup(["script", "style", "head"]):
-        tag.decompose()
-    for tag in soup.find_all(True):
-        for attribute, value in list(tag.attrs.items()):
-            if re.search(r"\bcid:", str(value), re.I):
-                if tag.name == "img":
-                    tag.replace_with(tag.get("alt", ""))
-                    break
-                del tag[attribute]
-    fragment = (soup.body or soup).decode_contents()
+    parser = _QuotedHTML()
+    parser.feed(html.get_content())
+    fragment = parser.fragment()
     return plain or _html_plain_text(fragment), fragment
 
 
@@ -399,21 +476,18 @@ def _history(message, *, forward=False, locale="ja"):
 
 def _forward_files(message):
     """Copy file bytes, without copying source message headers or CID links."""
-    for part in message.iter_parts():
-        if (part.get_content_disposition() == "attachment" or part.get_filename()
-                or (part.get_content_maintype() != "multipart"
-                    and part.get_content_type() not in ("text/plain", "text/html"))):
-            data = part.get_payload(decode=True)
-            if data is None:
-                raise GmailValidationError("Unsupported multipart attachment; review before forwarding")
-            yield part.get_filename() or "attachment", data, part.get_content_type()
-        elif part.get_content_maintype() == "multipart":
-            yield from _forward_files(part)
+    for kind, part in _mime_parts(message):
+        if kind != "attachment":
+            continue
+        data = part.get_payload(decode=True)
+        if data is None:
+            raise GmailValidationError("Unsupported multipart attachment; review before forwarding")
+        yield part.get_filename() or "attachment", data, part.get_content_type()
 
 
 def signature_missing(message, signatures):
     """Look only at the last five nonempty lines before quoted history."""
-    html = message.get_body(preferencelist=("html",))
+    html = mime_body(message, ("html",))
     if html:
         from bs4 import BeautifulSoup
 
@@ -422,7 +496,7 @@ def signature_missing(message, signatures):
             quote.decompose()
         text = _html_plain_text(str(soup))
     else:
-        plain = message.get_body(preferencelist=("plain",))
+        plain = mime_body(message, ("plain",))
         text = plain.get_content() if plain else ""
     lines = []
     for line in text.splitlines():
@@ -650,17 +724,22 @@ def _headers(part):
 
 def _parts(part):
     """Keep attached messages intact and out of the parent body."""
-    disposition = _headers(part).get("content-disposition", "").lower()
-    mime = part.get("mimeType", "").lower()
-    if part.get("filename") or disposition.startswith("attachment"):
-        yield "attachment", part
-    elif mime.startswith("multipart/") or (not mime and part.get("parts")):
+    headers = _headers(part)
+    meta = EmailMessage(policy=policy.default)
+    for key in ("content-type", "content-disposition"):
+        if key in headers:
+            meta[key] = re.sub(r"\r?\n[ \t]+", " ", headers[key])
+    mime = (part.get("mimeType") or "").lower()
+    if not mime and part.get("parts"):
+        mime = "multipart/mixed"
+    if not part.get("filename") and meta.get_filename():
+        part = {**part, "filename": meta.get_filename()}
+    kind = _part_kind(mime, part.get("filename"), meta.get_content_disposition())
+    if kind == "multipart":
         for child in part.get("parts", []):
             yield from _parts(child)
-    elif mime in ("text/plain", "text/html"):
-        yield mime[5:], part
     elif mime or part.get("body", {}).get("attachmentId"):
-        yield "attachment", part
+        yield kind, part
 
 
 def _part_info(part):
@@ -749,6 +828,52 @@ def _label_changes(labels, add, remove, archive, unarchive):
     return sorted(added), sorted(removed)
 
 
+_CREATE_UNKNOWN = "作成結果が不明です。作成された可能性があります。drafts で確認してからやり直してください。"
+
+
+def _execute_write(request):
+    """Keep OAuth preflight and transport settings, never replay a Gmail write."""
+    if not isinstance(request, HttpRequest):
+        return request.execute(num_retries=0)
+
+    import httplib2
+    from google_auth_httplib2 import AuthorizedHttp
+
+    auth = request.http
+    if not isinstance(auth, AuthorizedHttp) or not isinstance(auth.http, httplib2.Http):
+        raise GmailValidationError("Unsupported Gmail write transport")
+    # Do not change process-wide RETRIES or share a connection with reads.
+    http = copy(auth.http)
+    http.connections = {}
+    http.follow_redirects = False
+    authorized = copy(auth)
+    authorized.http = http
+    authorized._max_refresh_attempts = 0
+    attempted = False
+
+    def send_once(conn, request_uri, method, body, headers):
+        nonlocal attempted
+        if attempted:
+            raise RuntimeError("Gmail write replay blocked")
+        attempted = True
+        # httplib2._conn_request retries BadStatusLine even with RETRIES=1.
+        headers["accept-encoding"] = "identity"
+        if conn.sock is None:
+            conn.connect()
+        conn.request(method, request_uri, body, headers)
+        response = conn.getresponse()
+        content = response.read()
+        return httplib2.Response(response), content
+
+    http._conn_request = send_once
+    try:
+        return request.execute(http=authorized, num_retries=0)
+    finally:
+        # Http.close() would also clear the original's shared credential stores.
+        for conn in http.connections.values():
+            conn.close()
+
+
 class GmailClient:
     def __init__(self, creds: Credentials):
         if not isinstance(creds, Credentials):
@@ -776,7 +901,8 @@ class GmailClient:
         if bool(message_id) == bool(thread_id):
             raise GmailValidationError("Select one message or thread")
         self.assert_account(expected_email)
-        added, removed = _label_changes(self.list_labels(), add, remove, archive, unarchive)
+        labels = self.list_labels()
+        added, removed = _label_changes(labels, add, remove, archive, unarchive)
         users = self._service.users()
         resource = users.messages() if message_id else users.threads()
         target = {"userId": "me", "id": message_id or thread_id}
@@ -800,17 +926,33 @@ class GmailClient:
         if before_write:
             before_write(result)
         try:
-            resource.modify(**target, body={"addLabelIds": added, "removeLabelIds": removed}).execute()
+            _execute_write(resource.modify(**target, body={"addLabelIds": added, "removeLabelIds": removed}))
             result["applied"] = True
             after = snapshot()
         except Exception as exc:
             reason = "readback_failed" if result["applied"] else "write_outcome_unknown"
             return {**result, "ok": False, "exit_code": 1, "applied": result["applied"] or None,
                     "errors": [f"{reason}:{type(exc).__name__}"],
-                    "next_action": "Inspect current labels before making further changes."}
+                    "next_action": "ラベルの変更結果が不明です。再操作の前に現在のラベルを確認してください。"}
         result["after"] = after
-        if before.keys() != after.keys() or any(
-                not set(added).issubset(ids) or set(removed).intersection(ids) for ids in after.values()):
+        names = {row["id"]: row["name"] for row in labels}
+        differences = {}
+        requested = set(added) | set(removed)
+        mismatch = before.keys() != after.keys()
+        for mid in before.keys() & after.keys():
+            expected = (set(before[mid]) | set(added)) - set(removed)
+            actual = set(after[mid])
+            if actual != expected:
+                mismatch = True
+            extra = actual - expected - requested
+            lost = expected - actual - requested
+            if extra or lost:
+                differences[mid] = {
+                    "added": sorted(names.get(key, key) for key in extra),
+                    "removed": sorted(names.get(key, key) for key in lost),
+                }
+        if mismatch:
+            result["label_differences"] = differences
             return {**result, "ok": False, "exit_code": 1, "errors": ["mismatch:labels"],
                     "next_action": "Inspect current labels; do not automatically reapply."}
         result["verified"] = True
@@ -945,12 +1087,11 @@ class GmailClient:
         self.assert_account(sender)
         msg = _new_message(sender, to, subject, body_text, cc, bcc, attachments)
         raw = _encode_message(msg)
-        return (
-            self._service.users()
-            .drafts()
-            .create(userId="me", body={"message": {"raw": raw}})
-            .execute()
-        )
+        request = self._service.users().drafts().create(userId="me", body={"message": {"raw": raw}})
+        try:
+            return _execute_write(request)
+        except Exception:
+            raise RuntimeError(_CREATE_UNKNOWN) from None
 
     def prepare_forward(self, message_id, *, expected_email, to, body_text=None, body_html=None,
                         attachments=None, include_attachments=True):
@@ -1084,24 +1225,25 @@ class GmailClient:
             body["message"]["threadId"] = content.thread_id
         resource = self._service.users().drafts()
         try:
-            response = (
+            response = _execute_write(
                 resource.update(userId="me", id=draft_id, body=body) if draft_id
                 else resource.create(userId="me", body=body)
-            ).execute()
+            )
         except Exception as exc:
             # Do not expose API response bodies containing private MIME in JSON.
             return {"schema_version": "gmail-draft/v1", "ok": False, "exit_code": 1,
                     "action": "update" if draft_id else "create", "applied": None,
                     "verified": False, "account": account, "draft_id": draft_id,
                     "errors": [f"write_outcome_unknown:{type(exc).__name__}"],
-                    "next_action": "Inspect Gmail before retrying; do not automatically create another draft."}
+                    "next_action": ("更新結果が不明です。get で下書きを確認してからやり直してください。" if draft_id else
+                                    _CREATE_UNKNOWN)}
         saved_id = response.get("id") if isinstance(response, dict) else None
         if not saved_id:
             return {"schema_version": "gmail-draft/v1", "ok": False, "exit_code": 1,
                     "action": "update" if draft_id else "create", "applied": True,
                     "account": account, "draft_id": draft_id, "verified": False,
                     "errors": ["write_response_missing_draft_id"],
-                    "next_action": "Inspect Gmail; do not automatically create another draft."}
+                    "next_action": "更新結果が不明です。get で下書きを確認してください。" if draft_id else _CREATE_UNKNOWN}
         try:
             result = self.verify_draft(saved_id, expected=content)
         except GmailDraftStateError as exc:
@@ -1156,12 +1298,11 @@ class GmailClient:
 
 
 def _extract_plain_text(payload: dict[str, Any]) -> str:
-    parts = [payload]
     out_plain: list[str] = []
     out_html: list[str] = []
-    while parts:
-        part = parts.pop()
-        parts.extend(reversed(part.get("parts") or []))
+    for kind, part in _parts(payload):
+        if kind == "attachment":
+            continue
         mime = (part.get("mimeType") or "").lower()
         body = part.get("body") or {}
         data = body.get("data") or ""

@@ -4,6 +4,10 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Prevent automatic Gmail write replays after disconnects. Exclude named
+  inline attachments from quoted, forwarded and exported bodies, filter
+  HTML in message history and flag unexpected label changes on readback.
+
 - Add `draft_url_unverified` to Gmail draft results and report
   `signature_check` as `not_configured`, `ok` or `missing` when composing drafts.
 
