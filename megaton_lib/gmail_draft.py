@@ -6,6 +6,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from .gmail_audit import AuditError, audit
 from .cli_help import build_parser, MegatonHelpFormatter
 
 
-READ_COMMANDS = ("search", "message", "thread", "attachment", "drafts")
+READ_COMMANDS = ("search", "message", "thread", "attachment", "drafts", "labels")
 
 
 def create_parser():
@@ -32,13 +33,26 @@ def create_parser():
                "No automatic retry, alternative connector, browser fallback, or sending."],
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("create", "reply", "get", "update", "verify", *READ_COMMANDS):
-        sub = commands.add_parser(name, formatter_class=MegatonHelpFormatter)
+    for name in ("create", "reply", "get", "update", "verify", "forward", "label", *READ_COMMANDS):
+        sub = commands.add_parser(name, formatter_class=MegatonHelpFormatter, allow_abbrev=name in READ_COMMANDS or name in ("get", "verify"))
         sub.add_argument("--account", help="Credential-store user (alias or email); replaces GMAIL_DRAFT_TOKEN_PATH")
         sub.add_argument("--expected-email", default=os.getenv("GMAIL_DRAFT_EXPECTED_EMAIL", ""),
                          help="Required OAuth mailbox identity; mismatches stop before writing")
         sub.add_argument("--format", choices=("json", "text"), default="json", help="Result output")
         sub.add_argument("--url-authuser", action="store_true", help="Include account email in Gmail URLs")
+        if name == "label":
+            target = sub.add_mutually_exclusive_group(required=True)
+            target.add_argument("--message-id")
+            target.add_argument("--thread-id")
+            sub.add_argument("--add", action="append", default=[], help="Label name or ID")
+            sub.add_argument("--remove", action="append", default=[], help="Label name or ID")
+            for flag, dest, label in (("star", "add", "STARRED"), ("unstar", "remove", "STARRED"),
+                                      ("read", "remove", "UNREAD"), ("unread", "add", "UNREAD")):
+                sub.add_argument("--" + flag, action="append_const", dest=dest, const=label)
+            archive = sub.add_mutually_exclusive_group()
+            archive.add_argument("--archive", action="store_true", help="Remove INBOX")
+            archive.add_argument("--unarchive", action="store_true", help="Add INBOX")
+            sub.add_argument("--apply", action="store_true", help="Modify once and verify")
         if name in ("search", "drafts"):
             sub.add_argument("--query", required=name == "search", help="Gmail search expression")
             sub.add_argument("--max", type=int, default=20, help="Page size (1-100)")
@@ -65,13 +79,16 @@ def create_parser():
         if name == "verify":
             sub.add_argument("--expected-json", type=Path, required=True,
                              help="Saved preview/get/write JSON containing the expected content summary")
-        if name in ("create", "reply", "update"):
+        if name in ("create", "reply", "update", "forward"):
             sub.add_argument("--apply", action="store_true", help="Create/update on Gmail; never send")
-            bodies = sub.add_mutually_exclusive_group() if name == "update" else sub
-            bodies.add_argument("--body-file", type=Path, required=name != "update", help="UTF-8 plain-text body; update requires a plain-only draft")
-            if name == "update":
-                bodies.add_argument("--body-html-file", type=Path,
-                                    help="Full UTF-8 HTML body for an existing HTML draft; regenerates text/plain, preserves attachments and CID images")
+            sub.add_argument("--expect-signature", action="append", help="Expected signature text; repeat for alternatives")
+            bodies = sub.add_mutually_exclusive_group(required=name in ("create", "reply"))
+            bodies.add_argument("--body-file", type=Path, help="UTF-8 plain-text body")
+            bodies.add_argument("--body-html-file", type=Path, help="UTF-8 HTML body; generates text/plain")
+            if name == "forward":
+                sub.add_argument("--message-id", required=True)
+                sub.add_argument("--to", action="append", required=True)
+                sub.add_argument("--no-attachments", action="store_true", help="Omit original attachments")
             files = sub.add_mutually_exclusive_group()
             files.add_argument("--attach", action="append", type=Path,
                                help="Repeat for each file; update replaces ordinary attachments, preserves inline parts")
@@ -87,6 +104,8 @@ def create_parser():
                 sub.add_argument("--clear-cc", action="store_true", help="Remove CC")
                 sub.add_argument("--clear-bcc", action="store_true", help="Remove BCC")
         if name == "reply":
+            sub.add_argument("--quote", action="store_true", help="Include original body")
+            sub.add_argument("--quote-locale", choices=("ja", "en"), default="ja")
             sub.add_argument("--message-id", required=True, help="Source Gmail message ID, not RFC Message-ID or thread ID")
             recipients = sub.add_mutually_exclusive_group()
             recipients.add_argument("--reply-all", dest="reply_all", action="store_true", default=True,
@@ -113,6 +132,8 @@ def _write_private(path, data):
 
 
 def _read(client, args):
+    if args.command == "labels":
+        return {"items": client.list_labels()}
     if args.command in ("search", "drafts"):
         options = dict(limit=args.max, page_token=args.page_token)
         if args.command == "drafts":
@@ -155,10 +176,31 @@ def _add_urls(row, account):
     row["url"] = row["thread_url"] or row["message_url"]
 
 
+def _undo_commands(args, result):
+    commands = []
+    for message_id, change in result["changes"].items():
+        added, removed = change["add"], change["remove"]
+        if not added and not removed:
+            continue
+        command = ["python", "-m", "megaton_lib.gmail_draft", "label", "--message-id", message_id]
+        if args.account:
+            command.extend(["--account", args.account])
+        command.extend(["--expected-email", result["account"]])
+        for identifier in added:
+            command.extend(["--archive"] if identifier == "INBOX" else ["--remove", identifier])
+        for identifier in removed:
+            command.extend(["--unarchive"] if identifier == "INBOX" else ["--add", identifier])
+        commands.append(shlex.join(command))
+    return commands
+
+
 def _run(args):
     # Help works without the optional Google dependencies installed.
-    from .gmail_client import (GmailClient, GmailDraftContent, GmailValidationError, SCOPES_DETECT, SCOPES_DRAFT, SCOPES_REPLY,
-                               credentials_from_authorized_user_file, load_draft_credentials_from_env)
+    from .gmail_client import (
+        GmailClient, GmailDraftContent, GmailValidationError, SCOPES_DETECT, SCOPES_DRAFT,
+        SCOPES_METADATA, SCOPES_MODIFY, SCOPES_REPLY, credentials_from_authorized_user_file,
+        load_draft_credentials_from_env, signature_missing,
+    )
 
     token_path = None
     if getattr(args, "account", None):
@@ -171,9 +213,11 @@ def _run(args):
     for field in ("cc", "bcc"):
         if getattr(args, f"clear_{field}", False) and getattr(args, field, None):
             raise GmailValidationError(f"--{field} and --clear-{field} cannot be combined")
-    scopes = SCOPES_REPLY if args.command == "reply" else SCOPES_DRAFT
+    scopes = SCOPES_REPLY if args.command in ("reply", "forward") else SCOPES_DRAFT
+    if args.command == "label":
+        scopes = SCOPES_MODIFY
     if args.command in READ_COMMANDS:
-        scopes = SCOPES_DETECT
+        scopes = SCOPES_METADATA if args.command == "labels" else SCOPES_DETECT
     options = {"draft_read": True} if args.command in ("drafts", "get", "verify") else {}
     creds = (credentials_from_authorized_user_file(token_path, scopes, **options) if token_path
              else load_draft_credentials_from_env(scopes=scopes, **options))
@@ -184,6 +228,14 @@ def _run(args):
             "account": account, "draft_id": None, "message_id": None, "errors": []}
     if args.command in READ_COMMANDS:
         return {**base, **_read(client, args)}
+    if args.command == "label":
+        plan = client.change_labels(
+            expected_email=account, message_id=args.message_id, thread_id=args.thread_id,
+            add=args.add, remove=args.remove, archive=args.archive, unarchive=args.unarchive,
+            apply=args.apply, before_write=lambda row: audit(args, {**base, **row}, before_write=True))
+        result = {**base, **plan}
+        result["undo_commands"] = _undo_commands(args, result)
+        return result
     if args.command in ("get", "verify"):
         draft = client.get_draft(args.draft_id)
         result = {**base, **draft.summary()}
@@ -199,24 +251,32 @@ def _run(args):
             result.update(client.verify_draft_summary(draft, expected=expected))
         return result
     body = args.body_file.read_text(encoding="utf-8") if args.body_file else None
+    html = args.body_html_file.read_text(encoding="utf-8") if args.body_html_file else None
     attachments = _attachments(args)
-    if args.command == "reply":
+    if args.command == "forward":
+        content = client.prepare_forward(args.message_id, expected_email=account, to=args.to,
+                                         body_text=body, body_html=html, attachments=attachments,
+                                         include_attachments=not args.no_attachments)
+    elif args.command == "reply":
         content = client.prepare_reply(args.message_id, expected_email=account, body_text=body,
+                                       body_html=html, quote=args.quote, quote_locale=args.quote_locale,
                                        reply_all=args.reply_all, self_aliases=args.self_alias, attachments=attachments)
     elif args.command == "create":
         content = GmailDraftContent.new(sender=account, to=args.to, cc=args.cc, bcc=args.bcc,
-                                       subject=args.subject, body_text=body, attachments=attachments)
+                                       subject=args.subject, body_text=body, body_html=html, attachments=attachments)
     else:
         draft = client.get_draft(args.draft_id)
         if draft.fingerprint != args.expected_fingerprint:
             raise GmailValidationError("Draft changed since read; get and review it again")
-        html_path = getattr(args, "body_html_file", None)
-        content = draft.content.updated(body_text=body,
-                                        body_html=html_path.read_text(encoding="utf-8") if html_path else None, to=args.to,
+        content = draft.content.updated(body_text=body, body_html=html, to=args.to,
                                         cc=[] if args.clear_cc else args.cc,
                                         bcc=[] if args.clear_bcc else args.bcc,
                                         subject=args.subject, attachments=attachments)
         base.update(draft_id=draft.id, message_id=draft.message_id, fingerprint=draft.fingerprint)
+    signatures = args.expect_signature or [os.getenv("MEGATON_GMAIL_SIGNATURE", "")]
+    signatures = [value for value in signatures if value.strip()]
+    if signatures and signature_missing(content.message, signatures):
+        base["warnings"] = ["expected_signature_missing"]
     if not args.apply:
         return {**base, **content.summary()}
     audit(args, {**base, **content.summary()}, before_write=True)

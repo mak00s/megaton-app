@@ -4,6 +4,10 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Add optional quoted replies, HTML composition, signature warnings and
+  forwarding to Gmail drafts. List existing labels and preview or apply
+  changes to one message or thread with readback and per-message undo commands.
+
 - Add Gmail CLI search, message, thread, attachment and draft listing commands,
   private body and attachment exports, optional account-aware Gmail links and
   a private JSONL audit log. Draft writes require a successful audit entry

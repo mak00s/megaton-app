@@ -188,7 +188,7 @@ def test_no_destructive_calls():
         tree = ast.parse(Path(module.__file__).read_text())
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                assert node.func.attr not in {"send", "delete", "trash", "untrash", "batchDelete", "modify", "batchModify"}
+                assert node.func.attr not in {"send", "delete", "trash", "untrash", "batchDelete", "batchModify"}
 
 
 def test_private_api_error(run, mailbox, tmp_path):
@@ -208,3 +208,98 @@ def test_concurrent_records(tmp_path):
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(append, range(16)))
     assert sorted(json.loads(line)["index"] for line in path.read_text().splitlines()) == list(range(16))
+
+
+@pytest.fixture
+def label_users(mailbox):
+    users, _ = mailbox
+    users.labels.return_value.list.return_value.execute.return_value = {"labels": [
+        {"id": "Label_1", "name": "Review", "type": "user"},
+        {"id": "INBOX", "name": "Inbox", "type": "system"},
+        {"id": "TRASH", "name": "Bin", "type": "system"},
+        {"id": "CATEGORY_SOCIAL", "name": "Social", "type": "system"},
+    ]}
+    return users
+
+
+def test_labels_and_preview(run, label_users):
+    labels, _ = run("labels")
+    assert labels["items"][0]["name"] == "Review" and labels["items"][0]["id"] == "Label_1"
+    result, _ = run("label", "--message-id", "m1", "--add", "Review", "--star", "--read", "--archive")
+    assert result["before"] == {"m1": ["INBOX"]} and not result["applied"]
+    assert result["add"] == ["Label_1", "STARRED"] and result["remove"] == ["INBOX", "UNREAD"]
+    command, = result["undo_commands"]
+    assert "--unarchive" in command and "--remove Label_1" in command and "UNREAD" not in command
+    label_users.messages.return_value.modify.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["SPAM", "TRASH", "Bin", "INBOX", "Inbox", "DRAFT", "SENT",
+                                  "Social", "CATEGORY_SOCIAL", "missing"])
+@pytest.mark.parametrize("flag", ["--add", "--remove"])
+def test_label_restrictions(run, label_users, name, flag):
+    run("label", "--message-id", "m1", flag, name, "--apply", code=1)
+    label_users.messages.return_value.modify.assert_not_called()
+    label_users.labels.return_value.create.assert_not_called()
+
+
+def test_label_readback_and_log(run, label_users, tmp_path):
+    messages = label_users.messages.return_value
+    messages.get.return_value.execute.side_effect = [
+        {"id": "m1", "labelIds": ["UNREAD"]}, {"id": "m1", "labelIds": ["Label_1", "INBOX"]}]
+    result, _ = run("label", "--message-id", "m1", "--add", "Label_1", "--unarchive", "--read", "--apply")
+    assert result["applied"] and result["verified"]
+    assert result["after"] == {"m1": ["INBOX", "Label_1"]} and result["message_url"]
+    messages.modify.assert_called_once_with(userId="me", id="m1",
+                                           body={"addLabelIds": ["INBOX", "Label_1"], "removeLabelIds": ["UNREAD"]})
+    assert messages.get.call_count == 2
+    records = [json.loads(line) for line in (tmp_path / "private/log").read_text().splitlines()]
+    assert [r["phase"] for r in records] == ["before_write", "result"]
+    assert records[-1]["add"] == result["add"] and records[-1]["remove"] == ["UNREAD"]
+
+
+def test_thread_labels_undo_only_changed_messages(run, label_users):
+    threads = label_users.threads.return_value
+    threads.get.return_value.execute.side_effect = [
+        {"id": "t1", "messages": [{"id": "m1", "labelIds": ["STARRED"]}, {"id": "m2", "labelIds": ["UNREAD"]}]},
+        {"id": "t1", "messages": [{"id": "m1", "labelIds": ["UNREAD"]}, {"id": "m2", "labelIds": ["UNREAD"]}]}]
+    result, _ = run("label", "--thread-id", "t1", "--unstar", "--unread", "--apply")
+    assert result["verified"] and result["url"].endswith("/t1")
+    command, = result["undo_commands"]
+    assert "--message-id m1" in command and "--add STARRED" in command and "--remove UNREAD" in command
+    threads.modify.assert_called_once()
+    assert threads.get.call_count == 2
+    label_users.messages.return_value.modify.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["write", "read", "mismatch"])
+def test_label_unknown_or_unverified(run, label_users, failure):
+    resource = label_users.messages.return_value
+    if failure == "write":
+        resource.modify.return_value.execute.side_effect = TimeoutError("private-body")
+    if failure == "read":
+        resource.get.return_value.execute.side_effect = [{"id": "m1"}, TimeoutError("private-body")]
+    result, _ = run("label", "--message-id", "m1", "--star", "--apply", code=1)
+    resource.modify.assert_called_once()
+    assert not result["verified"] and result["applied"] is (None if failure == "write" else True)
+
+
+@pytest.mark.parametrize("grant", ["readonly", "labels", "compose"])
+def test_label_needs_modify(run, label_users, monkeypatch, grant):
+    def loader(scopes):
+        api._require_gmail_scopes(["https://www.googleapis.com/auth/gmail." + grant], scopes)
+    monkeypatch.setattr(api, "load_draft_credentials_from_env", loader)
+    result, _ = run("label", "--message-id", "m1", "--star", "--apply", code=1)
+    assert "gmail.modify" in result["next_action"]
+    label_users.messages.return_value.modify.assert_not_called()
+
+
+def test_missing_scope_metadata_blocks_modify():
+    with pytest.raises(api.GmailScopeError, match="gmail.modify"):
+        api.credentials_from_authorized_user_info({}, api.SCOPES_MODIFY)
+
+
+def test_label_conflicts_and_audit_failure(run, label_users, tmp_path, monkeypatch):
+    run("label", "--message-id", "m1", "--star", "--unstar", "--apply", code=1)
+    monkeypatch.setenv("MEGATON_GMAIL_AUDIT_LOG", str(tmp_path))
+    run("label", "--message-id", "m1", "--star", "--apply", code=1)
+    label_users.messages.return_value.modify.assert_not_called()

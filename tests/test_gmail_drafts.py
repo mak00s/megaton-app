@@ -1033,3 +1033,110 @@ def test_saved_summary_without_new_body_keys_still_verifies():
     changed = deepcopy(summary)
     changed["body_parts"][1]["content_id"] = "<other@example>"
     assert not gc.verify_draft_summary(draft, expected=changed)["verified"]
+
+
+@pytest.mark.parametrize("locale", ["ja", "en"])
+@pytest.mark.parametrize("source_html", [False, True])
+def test_quote_formats_and_signature(cli_setup, tmp_path, capsys, locale, source_html):
+    client, service = cli_setup
+    source = service.source
+    source["Date"] = "Mon, 05 Jan 2026 10:00:00 +0900"
+    source.set_content("Hidden <text>\n\nLast line")
+    if source_html:
+        source.add_alternative('<p>Hidden <b>text</b></p><img src="cid:pic">', subtype="html")
+        source.get_payload()[1].add_related(b"image", maintype="image", subtype="png", cid="<pic>")
+    body = tmp_path / "body.html"
+    body.write_text("<div>Answer</div><div>Sample</div>")
+    args = ["reply", "--message-id", "source", "--body-html-file", str(body), "--quote",
+            "--expect-signature", "Hidden", "--apply"]
+    if locale == "en":
+        args += ["--quote-locale", locale]
+    assert cli.main(args) == 0
+    output = capsys.readouterr()
+    result = json.loads(output.out)
+    assert result["verified"] and result["warnings"] == ["expected_signature_missing"]
+    assert "Hidden" not in output.out + output.err + (tmp_path / "audit.jsonl").read_text()
+    msg = client.get_draft(result["draft_id"]).content.message
+    text = msg.get_body(("plain",)).get_content().replace("\r\n", "\n")
+    html = msg.get_body(("html",)).get_content()
+    assert "Answer" in text and "Sample" in text and "> Hidden <text>\n> \n> Last line" in text
+    if locale == "ja":
+        assert "2026年1月5日(月) 10:00" in text and "2026年1月5日(月) 10:00" in html
+    else:
+        assert "On Mon, 05 Jan 2026" in text and " wrote:" in text
+    assert '<div class="gmail_quote">' in html and '<blockquote class="gmail_quote">' in html
+    assert ("<b>text</b>" if source_html else "&lt;text&gt;") in html
+    assert "cid:" not in html and not result["attachments"]
+
+
+def test_html_create_and_signature_update(cli_setup, tmp_path, capsys, monkeypatch):
+    client, service = cli_setup
+    monkeypatch.setenv("MEGATON_GMAIL_SIGNATURE", "Missing")
+    body = tmp_path / "body.html"
+    body.write_text("<p>Example</p><div>Sample</div>")
+    args = ["create", "--to", "other@example.com", "--subject", "Test", "--body-html-file", str(body)]
+    with pytest.raises(SystemExit):
+        cli.create_parser().parse_args([*args, "--body-file", "other.txt"])
+    assert cli.main([*args, "--expect-signature", "Other", "--expect-signature", "Sample", "--apply"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert "warnings" not in result and result["verified"]
+    msg = client.get_draft(result["draft_id"]).content.message
+    assert "Sample" in msg.get_body(("plain",)).get_content()
+    assert "<div>Sample</div>" in msg.get_body(("html",)).get_content()
+    assert cli.main(["update", "--draft-id", result["draft_id"], "--expected-fingerprint",
+                     result["fingerprint"], "--cc", "copy@example.com"]) == 0
+    assert json.loads(capsys.readouterr().out)["warnings"] == ["expected_signature_missing"]
+    assert len(service.writes) == 1
+
+
+@pytest.mark.parametrize("omit", [True, False])
+def test_forward(cli_setup, tmp_path, capsys, omit):
+    client, service = cli_setup
+    source = service.source
+    source["Date"] = "Mon, 05 Jan 2026 10:00:00 +0900"
+    source.replace_header("Subject", "Fwd: Test" if omit else "Test")
+    source.add_attachment(b"original", maintype="application", subtype="pdf", filename="old.pdf")
+    extra = tmp_path / "new.txt"
+    extra.write_text("extra")
+    args = ["forward", "--message-id", "src", "--to", "new@example.com",
+            "--attach", str(extra), "--expect-signature", "Original"]
+    if omit:
+        args += ["--no-attachments", "--body-file", str(extra)]
+    assert cli.main(args) == 0
+    assert not service.writes and not json.loads(capsys.readouterr().out)["applied"]
+    assert cli.main([*args, "--apply"]) == 0
+    output = capsys.readouterr()
+    result = json.loads(output.out)
+    assert result["verified"] and result["subject"] == "Fwd: Test" and result["warnings"]
+    assert result["to"] == ["new@example.com"] and not result["cc"] and not result["bcc"]
+    assert not result["in_reply_to"] and not result["references"]
+    assert len(service.writes) == 1 and "threadId" not in service.writes[0][1]["body"]["message"]
+    assert [a["filename"] for a in result["attachments"]] == (["new.txt"] if omit else ["old.pdf", "new.txt"])
+    body = client.get_draft(result["draft_id"]).content.message.get_body(("plain",)).get_content()
+    for heading in ("---------- Forwarded message ---------", "From:", "Date:", "Subject:", "To:", "Cc:"):
+        assert heading in body
+    assert "hidden@example.com" not in body and "Original private body" in body
+    log = (tmp_path / "audit.jsonl").read_text()
+    assert "Original private body" not in output.out + output.err + log
+    assert json.loads(log.splitlines()[-1])["source_message_id"] == "src"
+
+
+def test_html_only_quote_and_forward(setup):
+    client, service = setup
+    service.source.set_content("<p>Old body</p>", subtype="html")
+    reply = client.prepare_reply("src", expected_email=service.account, body_text="New body", quote=True)
+    assert "> Old body" in reply.message.get_body(("plain",)).get_content()
+    assert "<p>Old body</p>" in reply.message.get_body(("html",)).get_content()
+    forward = client.prepare_forward("src", expected_email=service.account, to=["other@example.com"],
+                                     body_html="<p>New body</p>")
+    assert forward.message.get_body(("plain",)).get_content().startswith("New body")
+    assert "<p>New body</p>" in forward.message.get_body(("html",)).get_content()
+    assert module.signature_missing(forward.message, ["Old body"])
+    assert not module.signature_missing(forward.message, ["New body"])
+
+
+def test_signature_tail_and_quote_boundary():
+    msg = EmailMessage()
+    msg.set_content("Early\n1\n2\n3\n4\nSigned\n\n> Quoted")
+    assert not module.signature_missing(msg, ["Signed"])
+    assert module.signature_missing(msg, ["Early", "Quoted"])

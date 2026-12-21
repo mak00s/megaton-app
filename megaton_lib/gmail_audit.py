@@ -45,6 +45,12 @@ def audit(args, result, *, before_write=False, exception=None):
     try:
         fields = ("draft_id", "message_id", "thread_id", "subject", "to", "cc", "bcc", "query")
         metadata = {k: result.get(k) or getattr(args, k, None) for k in fields}
+        if args.command == "label":
+            metadata.update(add=result.get("add", []), remove=result.get("remove", []),
+                            changes=result.get("changes", {}), applied=result.get("applied"),
+                            verified=result.get("verified"))
+        if args.command in ("reply", "forward"):
+            metadata["source_message_id"] = args.message_id
         items = result.get("items")
         if items is not None:
             metadata["items"] = [{k: row[k] for k in fields if k in row} for row in items]

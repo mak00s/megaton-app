@@ -17,7 +17,7 @@ from email.headerregistry import HeaderRegistry
 from email.message import EmailMessage
 from email.parser import BytesParser
 from email.utils import getaddresses, formataddr
-from html import unescape
+from html import escape, unescape
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 from urllib.parse import unquote
@@ -30,6 +30,8 @@ from googleapiclient.discovery import build
 SCOPES_DETECT = ["https://www.googleapis.com/auth/gmail.readonly"]
 SCOPES_DRAFT = ["https://www.googleapis.com/auth/gmail.compose"]
 SCOPES_REPLY = [*SCOPES_DETECT, *SCOPES_DRAFT]
+SCOPES_MODIFY = ["https://www.googleapis.com/auth/gmail.modify"]
+SCOPES_METADATA = ["https://www.googleapis.com/auth/gmail.metadata"]
 
 
 class GmailValidationError(ValueError):
@@ -95,6 +97,8 @@ def credentials_from_authorized_user_info(
     # with the token's original grant; substituting narrower scope names can
     # produce invalid_scope even when gmail.modify covers the operation.
     token_scopes = token_info.get("scopes")
+    if token_scopes is None and set(scopes).intersection(SCOPES_MODIFY):
+        _require_gmail_scopes([], scopes)
     if token_scopes is not None:
         if isinstance(token_scopes, str):
             token_scopes = token_scopes.split()
@@ -279,14 +283,25 @@ def _attach(message: EmailMessage, attachments):
         message.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
 
 
-def _new_message(sender, to, subject, body_text, cc=None, bcc=None, attachments=None):
+def _new_message(sender, to, subject, body_text, cc=None, bcc=None, attachments=None,
+                 *, body_html=None, history=None):
+    if (body_text is None) == (body_html is None):
+        raise GmailValidationError("Specify one plain or HTML body")
     message = EmailMessage(policy=policy.SMTP)
     message["From"] = sender
     for name, values in zip(("To", "Cc", "Bcc"), _recipients(to, cc, bcc)):
         if values:
             message[name] = ", ".join(values)
     message["Subject"] = subject
-    message.set_content(body_text)
+    plain = _html_plain_text(body_html) if body_html is not None else body_text
+    if history:
+        old_text, old_html = history
+        authored = body_html if body_html is not None else _plain_html(plain)
+        body_html = (f"<div>{authored}</div><br>" if authored else "") + old_html
+        plain = (plain.rstrip() + "\n\n" if plain else "") + old_text
+    message.set_content(plain)
+    if body_html is not None:
+        message.add_alternative(body_html, subtype="html")
     _attach(message, attachments)
     return message
 
@@ -328,6 +343,97 @@ def _html_plain_text(body_html: str) -> str:
     text = re.sub(r"[ \t\r\f\v]+", " ", soup.get_text())
     text = re.sub(r" *\n *", "\n", text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _plain_html(text):
+    return "<br>".join(escape(line) for line in text.splitlines())
+
+
+def _source_bodies(message):
+    from bs4 import BeautifulSoup
+
+    text = message.get_body(preferencelist=("plain",))
+    html = message.get_body(preferencelist=("html",))
+    plain = text.get_content().rstrip("\r\n") if text else ""
+    if html is None:
+        return plain, _plain_html(plain)
+    soup = BeautifulSoup(html.get_content(), "html.parser")
+    for tag in soup(["script", "style", "head"]):
+        tag.decompose()
+    for tag in soup.find_all(True):
+        for attribute, value in list(tag.attrs.items()):
+            if re.search(r"\bcid:", str(value), re.I):
+                if tag.name == "img":
+                    tag.replace_with(tag.get("alt", ""))
+                    break
+                del tag[attribute]
+    fragment = (soup.body or soup).decode_contents()
+    return plain or _html_plain_text(fragment), fragment
+
+
+def _history(message, *, forward=False, locale="ja"):
+    plain, html = _source_bodies(message)
+    sender = str(message.get("From", ""))
+    date = message.get("Date")
+    if forward:
+        lines = ["---------- Forwarded message ---------"]
+        lines.extend(f"{name}: {message[name]}" for name in ("From", "Date", "Subject", "To", "Cc")
+                     if message.get(name))
+        header = "\n".join(lines)
+        return (header + "\n\n" + plain,
+                f'<div class="gmail_quote"><div class="gmail_attr">{_plain_html(header)}</div><br>{html}</div>')
+    when = str(date or "")
+    if locale == "ja":
+        dt = getattr(date, "datetime", None)
+        if dt:
+            weekday = "月火水木金土日"[dt.weekday()]
+            when = f"{dt.year}年{dt.month}月{dt.day}日({weekday}) {dt:%H:%M}"
+        heading = f"{when} {sender}:".lstrip()
+    else:
+        heading = f"On {when}, {sender} wrote:" if when else f"{sender} wrote:"
+    quoted = "\n".join("> " + line for line in plain.splitlines())
+    return (heading + "\n" + quoted,
+            f'<div class="gmail_quote"><div class="gmail_attr">{escape(heading)}</div>'
+            f'<blockquote class="gmail_quote">{html}</blockquote></div>')
+
+
+def _forward_files(message):
+    """Copy file bytes, without copying source message headers or CID links."""
+    for part in message.iter_parts():
+        if (part.get_content_disposition() == "attachment" or part.get_filename()
+                or (part.get_content_maintype() != "multipart"
+                    and part.get_content_type() not in ("text/plain", "text/html"))):
+            data = part.get_payload(decode=True)
+            if data is None:
+                raise GmailValidationError("Unsupported multipart attachment; review before forwarding")
+            yield part.get_filename() or "attachment", data, part.get_content_type()
+        elif part.get_content_maintype() == "multipart":
+            yield from _forward_files(part)
+
+
+def signature_missing(message, signatures):
+    """Look only at the last five nonempty lines before quoted history."""
+    html = message.get_body(preferencelist=("html",))
+    if html:
+        from bs4 import BeautifulSoup
+
+        soup = BeautifulSoup(html.get_content(), "html.parser")
+        for quote in soup.select(".gmail_quote, blockquote"):
+            quote.decompose()
+        text = _html_plain_text(str(soup))
+    else:
+        plain = message.get_body(preferencelist=("plain",))
+        text = plain.get_content() if plain else ""
+    lines = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith((">", "---------- Forwarded message")) or re.match(
+                r"^(On .* wrote:|\d+年\d+月\d+日.*:)$", line):
+            break
+        if line:
+            lines.append(line)
+    tail = "\n".join(lines[-5:])
+    return not any(signature in tail for signature in signatures)
 
 
 def _set_body_content(part: EmailMessage, text: str, subtype: str) -> None:
@@ -408,9 +514,9 @@ class GmailDraftContent:
     thread_id: str = ""
 
     @classmethod
-    def new(cls, *, sender: str, to: list[str], subject: str, body_text: str,
-            cc=None, bcc=None, attachments=None) -> GmailDraftContent:
-        return cls(_new_message(sender, to, subject, body_text, cc, bcc, attachments))
+    def new(cls, *, sender: str, to: list[str], subject: str, body_text: str | None = None,
+            body_html=None, cc=None, bcc=None, attachments=None) -> GmailDraftContent:
+        return cls(_new_message(sender, to, subject, body_text, cc, bcc, attachments, body_html=body_html))
 
     def summary(self) -> dict[str, Any]:
         message = self.message
@@ -610,6 +716,39 @@ def _page(resource, query, limit, page_token):
     return resource.list(**params).execute()
 
 
+_EDITABLE_SYSTEM = {"STARRED", "UNREAD", "IMPORTANT"}
+
+
+def _label_changes(labels, add, remove, archive, unarchive):
+    def resolve(value):
+        if not value or value.upper() in {"INBOX", "SPAM", "TRASH", "DRAFT", "SENT"}:
+            raise GmailValidationError("Restricted label; INBOX requires --archive or --unarchive")
+        if value in _EDITABLE_SYSTEM:
+            return value
+        matches = [row for row in labels if value in (row["name"], row["id"])]
+        if len(matches) != 1:
+            raise GmailValidationError("Unknown or ambiguous label; check labels")
+        row = matches[0]
+        identifier = row["id"]
+        if identifier in _EDITABLE_SYSTEM:
+            return identifier
+        if row.get("type") != "user" or identifier.upper() in {"INBOX", "SPAM", "TRASH", "DRAFT", "SENT"}:
+            raise GmailValidationError("Cannot modify this system label")
+        return identifier
+
+    added = {resolve(value) for value in add}
+    removed = {resolve(value) for value in remove}
+    if archive:
+        removed.add("INBOX")
+    if unarchive:
+        added.add("INBOX")
+    if not added and not removed:
+        raise GmailValidationError("Specify a label change")
+    if added & removed:
+        raise GmailValidationError("Conflicting label changes")
+    return sorted(added), sorted(removed)
+
+
 class GmailClient:
     def __init__(self, creds: Credentials):
         if not isinstance(creds, Credentials):
@@ -625,6 +764,57 @@ class GmailClient:
         if actual.casefold() != expected[0].casefold():
             raise GmailValidationError("Gmail OAuth account does not match expected_email")
         return actual
+
+    def list_labels(self):
+        response = self._service.users().labels().list(userId="me").execute()
+        return [{"id": row["id"], "name": row["name"], "type": row.get("type")}
+                for row in response.get("labels", [])]
+
+    def change_labels(self, *, expected_email, message_id=None, thread_id=None, add=(), remove=(),
+                      archive=False, unarchive=False, apply=False, before_write=None):
+        """Modify one selected resource once. Keep per-message state for exact undo."""
+        if bool(message_id) == bool(thread_id):
+            raise GmailValidationError("Select one message or thread")
+        self.assert_account(expected_email)
+        added, removed = _label_changes(self.list_labels(), add, remove, archive, unarchive)
+        users = self._service.users()
+        resource = users.messages() if message_id else users.threads()
+        target = {"userId": "me", "id": message_id or thread_id}
+
+        def snapshot():
+            data = resource.get(**target, format="minimal").execute()
+            if data["id"] != target["id"]:
+                raise GmailValidationError("Unexpected label target")
+            messages = [data] if message_id else data["messages"]
+            if not messages:
+                raise GmailValidationError("No messages in thread")
+            return {m["id"]: sorted(m.get("labelIds", [])) for m in messages}
+
+        before = snapshot()
+        changes = {mid: {"add": sorted(set(added) - set(ids)), "remove": sorted(set(removed) & set(ids))}
+                   for mid, ids in before.items()}
+        result = {"message_id": message_id, "thread_id": thread_id, "before": before, "changes": changes,
+                  "add": added, "remove": removed, "applied": False, "verified": False}
+        if not apply:
+            return result
+        if before_write:
+            before_write(result)
+        try:
+            resource.modify(**target, body={"addLabelIds": added, "removeLabelIds": removed}).execute()
+            result["applied"] = True
+            after = snapshot()
+        except Exception as exc:
+            reason = "readback_failed" if result["applied"] else "write_outcome_unknown"
+            return {**result, "ok": False, "exit_code": 1, "applied": result["applied"] or None,
+                    "errors": [f"{reason}:{type(exc).__name__}"],
+                    "next_action": "Inspect current labels before making further changes."}
+        result["after"] = after
+        if before.keys() != after.keys() or any(
+                not set(added).issubset(ids) or set(removed).intersection(ids) for ids in after.values()):
+            return {**result, "ok": False, "exit_code": 1, "errors": ["mismatch:labels"],
+                    "next_action": "Inspect current labels; do not automatically reapply."}
+        result["verified"] = True
+        return result
 
     def search_messages(self, query: str, max_results: int = 50) -> list[dict[str, str]]:
         """Search Gmail with q syntax and return message references."""
@@ -762,8 +952,26 @@ class GmailClient:
             .execute()
         )
 
+    def prepare_forward(self, message_id, *, expected_email, to, body_text=None, body_html=None,
+                        attachments=None, include_attachments=True):
+        account = self.assert_account(expected_email)
+        source = self._service.users().messages().get(userId="me", id=message_id, format="raw").execute()
+        msg = _parse_message(source["raw"])
+        if not _addresses(to):
+            raise GmailValidationError("Forward requires an explicit recipient")
+        subject = str(msg.get("Subject", ""))
+        if not re.match(r"^\s*fwd:", subject, re.I):
+            subject = "Fwd: " + subject
+        if body_text is None and body_html is None:
+            body_text = ""
+        files = list(_forward_files(msg)) if include_attachments else []
+        files.extend(attachments or [])
+        return GmailDraftContent(_new_message(account, to, subject, body_text, attachments=files,
+                                               body_html=body_html, history=_history(msg, forward=True)))
+
     def prepare_reply(
-        self, message_id: str, *, expected_email: str, body_text: str,
+        self, message_id: str, *, expected_email: str, body_text: str | None = None,
+        body_html: str | None = None, quote=False, quote_locale="ja",
         reply_all: bool = True, self_aliases: Sequence[str] = (),
         attachments: list[tuple[str, bytes, str]] | None = None,
     ) -> GmailDraftContent:
@@ -796,7 +1004,8 @@ class GmailClient:
         to, cc, _ = _recipients(to, cc, [], exclude=own)
         if not to:
             raise GmailValidationError("Reply has no external To recipient")
-        reply = _new_message(account, to, str(msg.get("Subject", "")), body_text, cc, [], attachments)
+        reply = _new_message(account, to, str(msg.get("Subject", "")), body_text, cc, [], attachments,
+                             body_html=body_html, history=_history(msg, locale=quote_locale) if quote else None)
         refs = str(msg.get("References", "")).split()
         if any(not re.fullmatch(r"<[^<>\s]+@[^<>\s]+>", ref) for ref in refs):
             raise GmailValidationError("Invalid References header")
