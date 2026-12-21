@@ -102,6 +102,11 @@ class Service:
         return {"id": draft_id, "message": {"id": value["id"]}}
 
 
+@pytest.fixture(autouse=True)
+def isolate_audit(monkeypatch, tmp_path):
+    monkeypatch.setenv("MEGATON_GMAIL_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
+
+
 @pytest.fixture
 def setup():
     service = Service()
@@ -860,6 +865,14 @@ def test_cli_preview_apply_get_verify_and_update(cli_setup, tmp_path, capsys):
     assert cli.main([*command, "--apply"]) == 0
     assert json.loads(capsys.readouterr().out)["verified"]
     assert len(service.writes) == 2
+    assert preview["thread_url"] and result["message_url"] and observed["url"]
+    log = (tmp_path / "audit.jsonl").read_text()
+    assert "Private reply" not in log
+    rows = [json.loads(line) for line in log.splitlines()]
+    assert [row["operation"] for row in rows if row["phase"] == "result"] == [
+        "reply", "reply", "verify", "get", "update", "update"]
+    assert [row["operation"] for row in rows if row["phase"] == "before_write"] == ["reply", "update"]
+    assert rows[-1]["draft_id"] == result["draft_id"] and rows[-1]["apply"]
 
 
 def test_cli_needs_account_and_rejects_send(cli_setup, monkeypatch, capsys):

@@ -32,6 +32,10 @@ SCOPES_DRAFT = ["https://www.googleapis.com/auth/gmail.compose"]
 SCOPES_REPLY = [*SCOPES_DETECT, *SCOPES_DRAFT]
 
 
+class GmailValidationError(ValueError):
+    """Public validation error with no API response or message content."""
+
+
 def parse_email_list(value: str | Sequence[str] | None) -> list[str]:
     """Parse RFC address lists/groups, with legacy semicolon/newline separators.
 
@@ -46,9 +50,9 @@ def parse_email_list(value: str | Sequence[str] | None) -> list[str]:
         try:
             header = HeaderRegistry()("To", part)
         except (ValueError, IndexError) as exc:
-            raise ValueError("Invalid email address") from exc
+            raise GmailValidationError("Invalid email address") from exc
         if header.defects or any(not a.username or not a.domain for a in header.addresses):
-            raise ValueError("Invalid email address")
+            raise GmailValidationError("Invalid email address")
         return [formataddr((a.display_name, a.addr_spec)) for a in header.addresses]
 
     result = []
@@ -80,13 +84,13 @@ def refresh_credentials(creds: Credentials) -> Credentials:
 
 def credentials_from_authorized_user_info(
     token_info: dict[str, Any] | str,
-    scopes: list[str],
+    scopes: list[str], *, draft_read=False,
 ) -> Credentials:
     """Load and refresh OAuth user credentials from token JSON data."""
     if isinstance(token_info, str):
         token_info = json.loads(token_info)
     if token_info.get("type") == "service_account" or "private_key" in token_info:
-        raise ValueError("Gmail requires a user OAuth token, not a service account.")
+        raise GmailValidationError("Gmail requires a user OAuth token, not a service account.")
     # Requested scopes describe the operation, not a new OAuth grant. Refresh
     # with the token's original grant; substituting narrower scope names can
     # produce invalid_scope even when gmail.modify covers the operation.
@@ -97,13 +101,13 @@ def credentials_from_authorized_user_info(
         if not isinstance(token_scopes, list) or not all(
             isinstance(scope, str) for scope in token_scopes
         ):
-            raise ValueError("Invalid OAuth token scopes")
-        _require_gmail_scopes(token_scopes, scopes)
+            raise GmailValidationError("Invalid OAuth token scopes")
+        _require_gmail_scopes(token_scopes, scopes, draft_read=draft_read)
     creds = refresh_credentials(Credentials.from_authorized_user_info(
         token_info, scopes if token_scopes is None else token_scopes
     ))
     if creds.granted_scopes is not None:
-        _require_gmail_scopes(creds.granted_scopes, scopes)
+        _require_gmail_scopes(creds.granted_scopes, scopes, draft_read=draft_read)
     return creds
 
 
@@ -111,7 +115,7 @@ class GmailScopeError(ValueError):
     """Existing grant cannot perform the caller's requested Gmail operation."""
 
 
-def _require_gmail_scopes(granted: Sequence[str], required: Sequence[str]) -> None:
+def _require_gmail_scopes(granted: Sequence[str], required: Sequence[str], *, draft_read=False) -> None:
     """Check only documented Gmail equivalents; never expand an OAuth grant."""
     available = set(granted)
     prefix = "https://www.googleapis.com/auth/gmail."
@@ -125,16 +129,25 @@ def _require_gmail_scopes(granted: Sequence[str], required: Sequence[str]) -> No
         available.add(prefix + "send")
     if prefix + "readonly" in available:
         available.add(prefix + "metadata")
-    if not set(required).issubset(available):
-        raise GmailScopeError("OAuth token lacks required Gmail scopes; no automatic reauthorization")
+    missing = set(required) - available
+    if draft_read and list(required) in (SCOPES_DETECT, SCOPES_DRAFT):
+        # Both drafts.list and drafts.get accept either grant.
+        if available.intersection(SCOPES_REPLY):
+            return
+        missing_text = " or ".join(SCOPES_REPLY)
+    elif missing:
+        missing_text = ", ".join(sorted(missing))
+    else:
+        return
+    raise GmailScopeError(f"OAuth token lacks required Gmail scopes: {missing_text}; no automatic reauthorization")
 
 
-def credentials_from_authorized_user_file(token_path: str | Path, scopes: list[str]) -> Credentials:
+def credentials_from_authorized_user_file(token_path: str | Path, scopes: list[str], *, draft_read=False) -> Credentials:
     """Load and refresh OAuth user credentials from a token JSON file."""
-    return credentials_from_authorized_user_info(Path(token_path).read_text(), scopes)
+    return credentials_from_authorized_user_info(Path(token_path).read_text(), scopes, draft_read=draft_read)
 
 
-def load_draft_credentials_from_env(*, env_prefix: str = "", scopes=None) -> Credentials:
+def load_draft_credentials_from_env(*, env_prefix: str = "", scopes=None, draft_read=False) -> Credentials:
     """Load only an explicitly configured user token; never use ADC/service accounts."""
     prefix = env_prefix.strip().upper()
 
@@ -144,11 +157,12 @@ def load_draft_credentials_from_env(*, env_prefix: str = "", scopes=None) -> Cre
         ).strip()
 
     scopes = SCOPES_DRAFT if scopes is None else scopes
+    options = {"draft_read": True} if draft_read else {}
     if value("TOKEN_JSON"):
-        return credentials_from_authorized_user_info(value("TOKEN_JSON"), scopes)
+        return credentials_from_authorized_user_info(value("TOKEN_JSON"), scopes, **options)
     if value("TOKEN_PATH"):
-        return credentials_from_authorized_user_file(value("TOKEN_PATH"), scopes)
-    raise ValueError("Set GMAIL_DRAFT_TOKEN_PATH or GMAIL_DRAFT_TOKEN_JSON to a user OAuth token")
+        return credentials_from_authorized_user_file(value("TOKEN_PATH"), scopes, **options)
+    raise GmailValidationError("Set GMAIL_DRAFT_TOKEN_PATH or GMAIL_DRAFT_TOKEN_JSON to a user OAuth token")
 
 
 def _saved_token_scopes(token_path: Path) -> list[str]:
@@ -258,10 +272,10 @@ def _recipients(to, cc, bcc, *, exclude=()):
 def _attach(message: EmailMessage, attachments):
     for filename, data, mime_type in attachments or []:
         if not filename or any(c in filename for c in "\r\n"):
-            raise ValueError("Attachment requires a safe filename")
+            raise GmailValidationError("Attachment requires a safe filename")
         maintype, separator, subtype = (mime_type or "application/octet-stream").partition("/")
         if not separator or not maintype or not subtype:
-            raise ValueError("Invalid attachment MIME type")
+            raise GmailValidationError("Invalid attachment MIME type")
         message.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
 
 
@@ -288,7 +302,7 @@ def _decode_raw(raw: str) -> bytes:
 def _parse_message(raw: str) -> EmailMessage:
     message = BytesParser(policy=policy.SMTP).parsebytes(_decode_raw(raw))
     if any(part.defects for part in message.walk()):
-        raise ValueError("Malformed MIME; refusing unsafe draft operation")
+        raise GmailValidationError("Malformed MIME; refusing unsafe draft operation")
     return message
 
 
@@ -340,7 +354,7 @@ def _update_html_body(message: EmailMessage, body_html: str) -> None:
 
     visit(message)
     if len(bodies["text/html"]) != 1 or len(bodies["text/plain"]) > 1:
-        raise ValueError("HTML update requires one unambiguous existing HTML body and at most one plain body")
+        raise GmailValidationError("HTML update requires one unambiguous existing HTML body and at most one plain body")
     html, ancestors = bodies["text/html"][0]
     def cid_references(value):
         return {unquote(cid) for cid in re.findall(r"\bcid:([^\s<>\"')]+)", unescape(value), flags=re.I)}
@@ -350,12 +364,12 @@ def _update_html_body(message: EmailMessage, body_html: str) -> None:
     old_refs = cid_references(html.get_content())
     new_refs = cid_references(body_html)
     if (old_refs & existing_cids) - new_refs or new_refs - existing_cids:
-        raise ValueError("HTML must retain existing embedded CID image references and not introduce unresolved CIDs")
+        raise GmailValidationError("HTML must retain existing embedded CID image references and not introduce unresolved CIDs")
     if bodies["text/plain"]:
         plain, plain_ancestors = bodies["text/plain"][0]
         common = [a for a, b in zip(ancestors, plain_ancestors) if a is b]
         if not common or common[-1].get_content_type() != "multipart/alternative":
-            raise ValueError("Plain and HTML bodies must belong to the same multipart/alternative")
+            raise GmailValidationError("Plain and HTML bodies must belong to the same multipart/alternative")
     else:
         plain = EmailMessage(policy=policy.SMTP)
         alternative = next((p for p in reversed(ancestors)
@@ -402,7 +416,7 @@ class GmailDraftContent:
         message = self.message
         for name in ("From", "To", "Cc", "Bcc", "Subject", "In-Reply-To", "References"):
             if len(message.get_all(name, [])) > 1:
-                raise ValueError(f"Duplicate MIME header: {name}")
+                raise GmailValidationError(f"Duplicate MIME header: {name}")
         attachments, bodies = [], []
         for part in message.walk():
             if part.is_multipart():
@@ -443,19 +457,19 @@ class GmailDraftContent:
         retain HTML/inline parts. Signed/encrypted/embedded MIME is rejected.
         """
         if body_text is not None and body_html is not None:
-            raise ValueError("Pass only one of body_text or body_html")
+            raise GmailValidationError("Pass only one of body_text or body_html")
         if body_html is not None and not isinstance(body_html, str):
-            raise ValueError("body_html must be a string")
+            raise GmailValidationError("body_html must be a string")
         message = deepcopy(self.message)
         if message.get_filename() or message.get_content_disposition() == "attachment":
-            raise ValueError("Attachment-only root MIME cannot be safely edited")
+            raise GmailValidationError("Attachment-only root MIME cannot be safely edited")
         allowed = {"multipart/mixed", "multipart/alternative", "multipart/related"}
         for part in message.walk():
             if (part.is_multipart() and part.get_content_type() not in allowed
                     or part.get_content_type() in {"application/pkcs7-mime", "application/pkcs7-signature"}):
-                raise ValueError("Unsupported signed/encrypted/embedded MIME; draft left unchanged")
+                raise GmailValidationError("Unsupported signed/encrypted/embedded MIME; draft left unchanged")
         if subject is not None and self.thread_id and subject != str(message.get("Subject", "")):
-            raise ValueError("Threaded draft subject must remain unchanged")
+            raise GmailValidationError("Threaded draft subject must remain unchanged")
         groups = _recipients(
             to if to is not None else message.get_all("To", []),
             cc if cc is not None else message.get_all("Cc", []),
@@ -473,7 +487,7 @@ class GmailDraftContent:
             leaves = [p for p in message.walk() if not p.is_multipart()
                       and not p.get_filename() and p.get_content_disposition() != "attachment"]
             if len(leaves) != 1 or leaves[0].get_content_type() != "text/plain":
-                raise ValueError("Body replacement requires a plain-text draft; HTML/inline content preserved")
+                raise GmailValidationError("Body replacement requires a plain-text draft; HTML/inline content preserved")
             leaves[0].set_content(body_text)
         if body_html is not None:
             _update_html_body(message, body_html)
@@ -524,20 +538,92 @@ def _draft_result(draft: GmailDraft, *, errors=(), verified=False) -> dict[str, 
             "verified": verified, "errors": list(errors), **draft.summary()}
 
 
+def _headers(part):
+    return {h["name"].lower(): h["value"] for h in part.get("headers", [])}
+
+
+def _parts(part):
+    """Keep attached messages intact and out of the parent body."""
+    disposition = _headers(part).get("content-disposition", "").lower()
+    mime = part.get("mimeType", "").lower()
+    if part.get("filename") or disposition.startswith("attachment"):
+        yield "attachment", part
+    elif mime.startswith("multipart/") or (not mime and part.get("parts")):
+        for child in part.get("parts", []):
+            yield from _parts(child)
+    elif mime in ("text/plain", "text/html"):
+        yield mime[5:], part
+    elif mime or part.get("body", {}).get("attachmentId"):
+        yield "attachment", part
+
+
+def _part_info(part):
+    body = part.get("body", {})
+    return {"filename": part.get("filename", ""), "mime_type": part.get("mimeType", ""),
+            "size": body.get("size", 0), "attachment_id": body.get("attachmentId")}
+
+
+@dataclass
+class MailView:
+    """Full Gmail message. Only the explicit summary is suitable for CLI output."""
+    message: dict[str, Any]
+
+    def parts(self, kind):
+        return [p for k, p in _parts(self.message.get("payload", {})) if k == kind]
+
+    def summary(self):
+        msg = self.message
+        headers = _headers(msg.get("payload", {}))
+        bodies = [{"mime_type": p["mimeType"], "size": _part_info(p)["size"]}
+                  for kind, p in _parts(msg.get("payload", {})) if kind != "attachment"]
+        return {"message_id": msg["id"], "thread_id": msg["threadId"],
+                **{key: headers.get(key, "") for key in ("from", "to", "cc", "date", "subject")},
+                "rfc_message_id": headers.get("message-id", ""), "labels": msg.get("labelIds", []),
+                "attachments": [_part_info(p) for p in self.parts("attachment")],
+                "has_body": bool(bodies), "body_length": sum(p["size"] for p in bodies),
+                "body_parts": bodies}
+
+    def select_attachment(self, *, attachment_id=None, filename=None):
+        if (attachment_id is None) == (filename is None):
+            raise GmailValidationError("Specify exactly one attachment ID or filename")
+        key, value = ("filename", filename) if filename is not None else ("attachment_id", attachment_id)
+        matches = [p for p in self.parts("attachment") if _part_info(p)[key] == value]
+        if len(matches) != 1:
+            raise AttachmentSelectionError(self.summary())
+        return matches[0]
+
+
+class AttachmentSelectionError(GmailValidationError):
+    def __init__(self, summary):
+        super().__init__("Expected one matching attachment; check the attachment list")
+        self.summary = summary
+
+
+def _page(resource, query, limit, page_token):
+    if not 1 <= limit <= 100:
+        raise GmailValidationError("--max must be between 1 and 100")
+    params = {"userId": "me", "maxResults": limit}
+    if query:
+        params["q"] = query
+    if page_token:
+        params["pageToken"] = page_token
+    return resource.list(**params).execute()
+
+
 class GmailClient:
     def __init__(self, creds: Credentials):
         if not isinstance(creds, Credentials):
-            raise ValueError("Gmail requires authorized-user OAuth credentials.")
+            raise GmailValidationError("Gmail requires authorized-user OAuth credentials.")
         self._service = build("gmail", "v1", credentials=creds, cache_discovery=False)
 
     def assert_account(self, expected_email: str) -> str:
         """Check the real OAuth mailbox; a sender string is not identity proof."""
         expected = _addresses([expected_email])
         if len(expected) != 1:
-            raise ValueError("Exactly one expected Gmail account is required")
+            raise GmailValidationError("Exactly one expected Gmail account is required")
         actual = self._service.users().getProfile(userId="me").execute()["emailAddress"]
         if actual.casefold() != expected[0].casefold():
-            raise ValueError("Gmail OAuth account does not match expected_email")
+            raise GmailValidationError("Gmail OAuth account does not match expected_email")
         return actual
 
     def search_messages(self, query: str, max_results: int = 50) -> list[dict[str, str]]:
@@ -561,6 +647,68 @@ class GmailClient:
             if not page_token or fetched >= max_results:
                 break
         return out
+
+    def message_view(self, message_id: str) -> MailView:
+        resource = self._service.users().messages()
+        return MailView(resource.get(userId="me", id=message_id, format="full").execute())
+
+    def thread_views(self, thread_id: str) -> list[MailView]:
+        resource = self._service.users().threads()
+        thread = resource.get(userId="me", id=thread_id, format="full").execute()
+        return [MailView(msg) for msg in thread["messages"]]
+
+    def search_page(self, query, *, by="message", limit=20, page_token=None, snippet=False):
+        users = self._service.users()
+        if by not in ("thread", "message"):
+            raise GmailValidationError("Unknown search mode")
+        threads = by == "thread"
+        page = _page(users.threads() if threads else users.messages(), query, limit, page_token)
+        rows = []
+        for ref in page.get(by + "s", []):
+            views = self.thread_views(ref["id"]) if threads else [self.message_view(ref["id"])]
+            latest = views[-1]
+            summary = latest.summary()
+            row = {key: summary[key] for key in ("thread_id", "date", "from", "to", "subject")}
+            row.update(id=ref["id"], message_id=summary["message_id"],
+                       labels=sorted({label for v in views for label in v.message.get("labelIds", [])}),
+                       has_attachments=any(v.parts("attachment") for v in views))
+            if snippet:
+                row["snippet"] = latest.message.get("snippet", "")
+            rows.append(row)
+        return {"items": rows, "next_page_token": page.get("nextPageToken")}
+
+    def drafts_page(self, query=None, *, limit=20, page_token=None):
+        resource = self._service.users().drafts()
+        page = _page(resource, query, limit, page_token)
+        rows = []
+        for ref in page.get("drafts", []):
+            draft = resource.get(userId="me", id=ref["id"], format="full").execute()
+            msg = draft["message"]
+            self._check_draft_state(ref["id"], msg)
+            headers = _headers(msg.get("payload", {}))
+            rows.append({"draft_id": draft["id"], "message_id": msg["id"],
+                         "thread_id": msg.get("threadId", ""), "updated_at": msg.get("internalDate"),
+                         **{key: headers.get(key, "") for key in ("subject", "to", "cc")}})
+        return {"items": rows, "next_page_token": page.get("nextPageToken")}
+
+    def part_bytes(self, view: MailView, part) -> bytes:
+        body = part["body"]
+        if body.get("attachmentId"):
+            resource = self._service.users().messages().attachments()
+            body = resource.get(userId="me", messageId=view.message["id"],
+                                id=body["attachmentId"]).execute()
+        data = body["data"]
+        decoded = base64.b64decode(data + "=" * (-len(data) % 4), altchars=b"-_", validate=True)
+        if len(decoded) != part["body"].get("size", len(decoded)):
+            raise GmailValidationError("Gmail part size mismatch")
+        return decoded
+
+    def export_body(self, view: MailView, body_format=None):
+        for kind in ((body_format,) if body_format else ("plain", "html")):
+            parts = view.parts(kind)
+            if parts:
+                return kind, b"\n".join(self.part_bytes(view, part) for part in parts)
+        raise GmailValidationError("No exportable text body")
 
     def get_message(self, message_id: str, *, with_attachments: bool = False) -> GmailMessage:
         full = (
@@ -633,13 +781,13 @@ class GmailClient:
         msg = _parse_message(source["raw"])
         for key in ("From", "Reply-To", "Message-ID", "Subject", "References"):
             if len(msg.get_all(key, [])) > 1:
-                raise ValueError(f"Ambiguous source header: {key}")
+                raise GmailValidationError(f"Ambiguous source header: {key}")
         parent = str(msg.get("Message-ID", "")).strip()
         if not re.fullmatch(r"<[^<>\s]+@[^<>\s]+>", parent):
-            raise ValueError("Source has no valid RFC Message-ID; cannot safely thread reply")
+            raise GmailValidationError("Source has no valid RFC Message-ID; cannot safely thread reply")
         own = {v.casefold() for v in _addresses([account, *self_aliases])}
         if own.intersection(v.casefold() for v in _addresses(msg.get_all("From", []))):
-            raise ValueError("Reply source is self-originated; select a received message")
+            raise GmailValidationError("Reply source is self-originated; select a received message")
         to = parse_email_list(msg.get_all("Reply-To", []) or msg.get_all("From", []))
         cc = []
         if reply_all:
@@ -647,11 +795,11 @@ class GmailClient:
             cc = parse_email_list(msg.get_all("Cc", []))
         to, cc, _ = _recipients(to, cc, [], exclude=own)
         if not to:
-            raise ValueError("Reply has no external To recipient")
+            raise GmailValidationError("Reply has no external To recipient")
         reply = _new_message(account, to, str(msg.get("Subject", "")), body_text, cc, [], attachments)
         refs = str(msg.get("References", "")).split()
         if any(not re.fullmatch(r"<[^<>\s]+@[^<>\s]+>", ref) for ref in refs):
-            raise ValueError("Invalid References header")
+            raise GmailValidationError("Invalid References header")
         reply["In-Reply-To"] = parent
         reply["References"] = " ".join(dict.fromkeys([*refs, parent]))
         return GmailDraftContent(reply, source["threadId"])
@@ -659,6 +807,13 @@ class GmailClient:
     def create_reply_draft(self, message_id: str, *, expected_email: str, **kwargs) -> dict[str, Any]:
         content = self.prepare_reply(message_id, expected_email=expected_email, **kwargs)
         return self.save_draft(content, expected_email=expected_email)
+
+    @staticmethod
+    def _check_draft_state(draft_id, message):
+        labels = message.get("labelIds")
+        labels = labels if isinstance(labels, list) and all(isinstance(x, str) for x in labels) else []
+        if "DRAFT" not in labels or {"SENT", "TRASH"}.intersection(labels):
+            raise GmailDraftStateError(draft_id, message.get("id"), labels)
 
     def get_draft(self, draft_id: str) -> GmailDraft:
         """Fetch an active draft, requiring DRAFT and rejecting SENT/TRASH labels.
@@ -669,10 +824,7 @@ class GmailClient:
         """
         draft = self._service.users().drafts().get(userId="me", id=draft_id, format="raw").execute()
         message = draft["message"]
-        labels = message.get("labelIds")
-        labels = labels if isinstance(labels, list) and all(isinstance(x, str) for x in labels) else []
-        if "DRAFT" not in labels or {"SENT", "TRASH"}.intersection(labels):
-            raise GmailDraftStateError(draft_id, message.get("id"), labels)
+        self._check_draft_state(draft_id, message)
         raw = _decode_raw(message["raw"])
         content = GmailDraftContent(_parse_message(message["raw"]), message.get("threadId", ""))
         fingerprint = hashlib.sha256(message.get("threadId", "").encode() + b"\0" + raw).hexdigest()
@@ -690,7 +842,7 @@ class GmailClient:
         """Compare a fetched snapshot with saved JSON; does not recheck live state."""
         actual = draft.content.summary()
         if expected.get("schema_version") != "gmail-draft/v1" or any(k not in expected for k in actual):
-            raise ValueError("Expected JSON must contain a complete gmail-draft/v1 content summary")
+            raise GmailValidationError("Expected JSON must contain a complete gmail-draft/v1 content summary")
         errors = [f"mismatch:{key}" for key in actual
                   if (key != "thread_id" or expected[key])
                   and _comparable(key, actual[key], expected[key]) != expected[key]]
@@ -709,15 +861,15 @@ class GmailClient:
         """
         account = self.assert_account(expected_email)
         if _addresses(content.message.get_all("From", [])) != [account.casefold()]:
-            raise ValueError("Draft From must match the OAuth mailbox")
+            raise GmailValidationError("Draft From must match the OAuth mailbox")
         content.summary()  # Validate MIME before writing.
         if not any(_addresses(content.message.get_all(name, [])) for name in ("To", "Cc", "Bcc")):
-            raise ValueError("At least one To, Cc or Bcc recipient is required")
+            raise GmailValidationError("At least one To, Cc or Bcc recipient is required")
         if draft_id:
             if not expected_fingerprint:
-                raise ValueError("Updates require expected_fingerprint")
+                raise GmailValidationError("Updates require expected_fingerprint")
             if self.get_draft(draft_id).fingerprint != expected_fingerprint:
-                raise ValueError("Draft changed since read; get and review it again")
+                raise GmailValidationError("Draft changed since read; get and review it again")
         body: dict[str, Any] = {"message": {"raw": _encode_message(content.message)}}
         if content.thread_id:
             body["message"]["threadId"] = content.thread_id
@@ -758,7 +910,7 @@ class GmailClient:
     ) -> dict[str, Any]:
         draft = self.get_draft(draft_id)
         if draft.fingerprint != expected_fingerprint:
-            raise ValueError("Draft changed since read; get and review it again")
+            raise GmailValidationError("Draft changed since read; get and review it again")
         return self.save_draft(draft.content.updated(**changes), expected_email=expected_email,
                                draft_id=draft_id, expected_fingerprint=expected_fingerprint)
 

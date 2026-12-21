@@ -585,11 +585,14 @@ appPropertiesを管理者が確認する。cleanup失敗は `ok=false`。共有�
 
 #### Draft-Only Reply and Update
 
-通常メールも含め、対象IDを明示した下書き操作だけを扱う。送信・自動返信・監視は提供しない。
+通常メールの検索・取得と下書き操作を扱う。送信・自動返信・監視は提供しない。
 認証は authorized-user OAuth のみ。サービスアカウント/ADC は拒否する。
 `SCOPES_REPLY` は `gmail.readonly` + `gmail.compose`。CLIでこれを要求するのは`reply`のみ。
-`create/get/update/verify` は `SCOPES_DRAFT` (composeのみ) を要求し、既存のcompose-only
-tokenをそのまま利用できる。既に付与されたscopeをこの選択で取り消すわけではない。
+`create/update` は `SCOPES_DRAFT` (gmail.compose)、`search/message/thread/attachment` は
+`SCOPES_DETECT` (gmail.readonly) が必要。`drafts/get/verify` は Gmail v1 の
+`users.drafts.list` と `users.drafts.get` の定義に従い gmail.readonly または
+gmail.compose を受け付ける。scope 情報のない旧 token では drafts は readonly、
+get/verify は従来の compose を指定する。既に付与されたscopeをこの選択で取り消すわけではない。
 token JSONにscopeが記録されている場合、必要な操作のscopeを満たすか確認し、記録された
 scopeのままrefreshする。既存の`gmail.modify`（または`https://mail.google.com/`）は
 readonly/composeを包含するものとして扱う。権限不足はrefresh前に停止し、refresh応答に
@@ -639,7 +642,7 @@ HTMLは実行・外部取得・サニタイズしない。CSSによる見た目�
 署名・暗号化・埋め込みメール等の複雑なMIME更新は拒否する。
 fingerprintは取得後の変更検知であり、Gmail UIとの同時編集を原子的に防ぐロックではない。
 
-CLI: `python -m megaton_lib.gmail_draft {create,reply,get,update,verify} --help`
+CLI: `python -m megaton_lib.gmail_draft {create,reply,get,update,verify,search,message,thread,attachment,drafts} --help`
 
 - `create/reply/update`: 既定preview。`--apply`時だけ書く。APIの読み取りやtoken refreshはpreviewでも発生する。
 - 共通: `--account <alias|email>`で既存ストアtokenと本人確認メールを指定できる。account指定時はtokenの環境変数よりストアを優先する。`--expected-email` / `GMAIL_DRAFT_EXPECTED_EMAIL`はストアのメールより優先する。account未指定時は従来のtoken環境変数と本人確認メールが必須。`--format json|text` (既定json)。
@@ -649,6 +652,50 @@ CLI: `python -m megaton_lib.gmail_draft {create,reply,get,update,verify} --help`
   排他的な`--body-file` / `--body-html-file`、`--to`, `--cc`, `--bcc`, `--clear-cc`, `--clear-bcc`に対応。thread所属の件名変更は拒否。
 - `get`: `--draft-id` 必須。`--body-output`で本文を明示exportできる。新規ファイルのみ、0600。既定はplain優先、HTMLのみならHTML本文を保存。`--body-format plain|html`で取得表現を限定でき、存在しなければ停止する。
 - `verify`: `--draft-id`, `--expected-json` 必須。preview/get/作成/更新の保存JSONを期待値とする。
+
+#### Gmail の検索と取得
+
+`python -m megaton_lib.gmail_draft` の後に次の引数を指定する。認証は上記の共通設定を使う。
+
+| 引数の例 | 結果 |
+|---|---|
+| `search --query "from:author@example.com" --by message --max 20` | `items` に id、message_id、thread_id、date、from、to、subject、labels、has_attachments。本文の抜粋は `--snippet` 指定時だけ。悪意のある内容も含み得るため取り扱いに注意する |
+| `message --message-id m1 --body-output body.txt --body-format plain` | From、To、Cc、Date、Subject、RFC Message-ID（`rfc_message_id`）、ラベル、添付一覧、本文の有無と長さ |
+| `thread --thread-id t1 --body-output-dir bodies` | `items` に message と同じ要約。指定時だけ新規ディレクトリ（0700）内に連番で本文を保存。本文のない行は保存を省略 |
+| `attachment --message-id m1 --attachment-id a1 --output report.pdf` | 保存したバイト数 `size` と `sha256`。`--attachment-id` の代わりに `--filename report.pdf` でも選べる。同名など一意に選べない場合は添付一覧を返して停止 |
+| `drafts --query "subject:report" --max 10` | `items` に draft_id、message_id、thread_id、subject、to、cc、updated_at。検索式は省略可。更新時刻には Gmail が返す `internalDate`（ミリ秒）を使用し、編集時刻との一致は保証しない。draft_id で get した最新の fingerprint を update に渡す |
+
+search と drafts は 1 ページずつ取得する。`--max` は 1〜100（既定 20）。
+`next_page_token` があれば同じ条件に `--page-token` を追加する。search の `--by thread` は
+スレッド ID を id に使い、末尾のメッセージから日時・ヘッダー・抜粋を、全メッセージからラベルと添付有無を取得する。
+一覧の各結果について詳細取得の API 呼び出しが発生する。
+
+新しい取得コマンドのヘッダーは Gmail が返した文字列。添付は filename、mime_type、size、attachment_id
+（埋め込みデータなら null）。保存先に添付名を使わない。`has_body` と `body_length` は添付を除いた
+plain/html パートの有無と合計バイト数。`body_parts` に形式別のサイズを返す。
+本文は既定では保存せず、端末にも出さない。message は `--body-output`、thread は
+`--body-output-dir` 指定時に plain 優先で HTML にフォールバックする。message は
+`--body-format plain|html` で形式を限定できる。本文・添付の保存はすべて新規ファイル（0600）限定。
+HTML は未加工のため、信頼できない内容として扱う。
+
+全コマンドの結果と一覧の各行に `thread_url`、`message_url` と `url`（スレッド優先）を追加。
+Gmail の `#all/<ID>` を使用し、下書き編集画面を直接開く保証はない。
+作成前のプレビューなど ID がない場合は null。`--url-authuser` を明示した場合だけ URL にアカウントを含める。
+
+#### Gmail CLI の監査ログ
+
+既定は `~/.local/state/megaton/gmail-audit.jsonl`。`MEGATON_GMAIL_AUDIT_LOG` で変更し、
+値が `off` のときだけ無効。専用ディレクトリ（0700）とファイル（0600）を使用し、
+既存の公開範囲が広い場合は拒否する。追記は O_APPEND と排他ロックを使用する。
+日時、ホスト、呼び出し元（`MEGATON_CALLER` または cwd）、操作、アカウント、apply、
+各 ID、件名、宛先、検索式、結果、例外型、件数を記録する。一覧は行ごとのメタデータも含む。
+本文・抜粋・添付データ・トークンは記録しない。ログ自体は機密として保管する。
+
+`--apply` は書き込み前に `phase=before_write` を同期保存できなければ停止する。
+この行の ok は事前記録の成功だけを示す。全操作の終了時に `phase=result` を追記する。
+読み取りや終了時の記録失敗は標準エラーに警告し、結果を保持する。書き込みを自動再試行しない。
+
+#### 下書きの出力
 
 JSON契約 `schema_version="gmail-draft/v1"`:
 `ok`, `exit_code`, `action`, `applied`, `verified`, `account`, `draft_id`, `message_id`,

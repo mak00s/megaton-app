@@ -4,6 +4,11 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Add Gmail CLI search, message, thread, attachment and draft listing commands,
+  private body and attachment exports, optional account-aware Gmail links and
+  a private JSONL audit log. Draft writes require a successful audit entry
+  before applying unless logging is explicitly disabled.
+
 - Add `megaton_lib.page_ledger` for shared page metadata, manual report ordering
   and language-specific views. Reports read displayed strings and never
   rewrite cells entered by people. Saves require the original snapshot,
