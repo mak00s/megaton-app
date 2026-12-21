@@ -4,6 +4,20 @@
 It relies on cooperating code. Other code in the same process can call the API
 directly, so the guard provides no isolation.
 
+## Effect boundaries
+
+- `create` makes an item owned by the current user without sharing it or
+  notifying anyone else.
+- `update` changes the contents of an existing item.
+- `label` adds or removes a classification such as a tag, label or archive
+  status without changing content or who can access the item.
+
+None covers notifications (including events with attendees and notification
+flags), creating or moving items into shared folders or projects, comments
+visible to others, or assigning work to another person. These actions can
+effectively send, publish or change permissions. Propose an allow-list change
+in a PR before adding any such operation.
+
 ## Adding an adapter
 
 1. Declare each supported action with `Operation(name, kind, effects)` and
@@ -23,8 +37,9 @@ directly, so the guard provides no isolation.
    raises `AuditError` before the write. Disable transport retries too.
    For Google API writes use `megaton_lib.google_write.execute_once`.
 4. Always pass `readback`. The guard calls `readback(write_result)` after a
-   successful write. An exception, `None` or `False` raises `ReadbackFailed`
-   and records an error. All other values are returned unchanged. Only when
+   successful write. Return a nonempty, truthy value confirming the saved state.
+   An exception or any falsy value raises `ReadbackFailed` and records an error.
+   Truthy values are returned unchanged. Only when
    the adapter verifies the write itself, as Gmail's `save_draft` does, pass
    `readback=service_guard.NO_READBACK` to return the write result directly.
    A write exception raises `WriteOutcomeUnknown`. Inspect the saved state
@@ -38,4 +53,17 @@ the adapter records its own outcome, as Gmail does for its combined save and
 verification. Use `audit_log.write_audit` for reads and adapter-owned results.
 Keep credentials and private content out of metadata. See the
 [audit path settings](REFERENCE.md#service-audit-logs). Unset a path variable to
-use its default. An empty or whitespace-only path blocks writes.
+use its default. Blank paths and `MEGATON_AUDIT_DIR=off` block writes when
+selected. Only a service-specific log variable accepts `off`.
+
+## Required adapter tests
+
+1. Record the API methods and key arguments for each operation on a fake
+   service. Compare them with the declared effects. Reject unexpected calls
+   and arguments that trigger notifications or sharing.
+2. Verify that `check_account` runs before writing and that an account
+   mismatch produces zero write API calls.
+
+See `test_gmail_write_contract` in `tests/test_service_guard.py` for both checks,
+and `test_account_mismatch_stops_all_writes` in `tests/test_gmail_drafts.py`
+for the draft client check.

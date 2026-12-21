@@ -75,7 +75,7 @@ def audit_path(service: str) -> Path | None:
     if not directory.strip():
         raise ValueError("MEGATON_AUDIT_DIR cannot be blank")
     if directory == "off":
-        return None
+        raise ValueError("MEGATON_AUDIT_DIR cannot disable logging")
     return Path(directory).expanduser() / f"{service}-audit.jsonl"
 
 

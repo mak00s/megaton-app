@@ -32,8 +32,7 @@ def test_path_precedence_and_disable(tmp_path, monkeypatch):
     assert audit_path("test-a_2") is None
     record("test-a_2")
     assert not override.exists() and not (tmp_path / "private").exists()
-    monkeypatch.setenv("MEGATON_AUDIT_DIR", "off")
-    assert audit_path("sample") is None
+    assert audit_path("sample") == tmp_path / "private/sample-audit.jsonl"
     monkeypatch.setenv("MEGATON_GMAIL_AUDIT_LOG", str(override))
     assert audit_path("gmail") == override
 
@@ -49,6 +48,21 @@ def test_blank_path_never_writes_in_current_directory(tmp_path, monkeypatch, cap
         record()
     record(phase="result")
     assert capsys.readouterr().err == "Warning: Sample audit log unavailable\n"
+    assert not list(tmp_path.iterdir())
+
+
+def test_off_is_only_valid_for_a_service(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MEGATON_AUDIT_DIR", "off")
+    with pytest.raises(ValueError, match="MEGATON_AUDIT_DIR"):
+        audit_path("sample")
+    with pytest.raises(AuditError):
+        record()
+    record(phase="result")
+    assert capsys.readouterr().err == "Warning: Sample audit log unavailable\n"
+    monkeypatch.setenv("MEGATON_GMAIL_AUDIT_LOG", "off")
+    assert audit_path("gmail") is None
+    record("gmail")
     assert not list(tmp_path.iterdir())
 
 

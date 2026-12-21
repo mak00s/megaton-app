@@ -578,15 +578,17 @@ appPropertiesを管理者が確認する。cleanup失敗は `ok=false`。共有�
 choose another private directory. `MEGATON_<SERVICE>_AUDIT_LOG` takes precedence
 and selects a file. Service names match `[a-z][a-z0-9_-]*`. Uppercase the
 name and replace hyphens with underscores for the environment variable.
-The literal value `off` disables logging at the selected level.
-An empty or whitespace-only value in the selected variable makes `audit_path`
-raise `ValueError`. The pre-write log then raises `AuditError` and blocks the
+Only `MEGATON_<SERVICE>_AUDIT_LOG=off` disables logging for that service.
+When the shared directory is selected, `MEGATON_AUDIT_DIR=off` is invalid.
+That setting or a blank selected path makes `audit_path` raise `ValueError`.
+The pre-write log then raises `AuditError` and blocks the
 write. Result logging warns on stderr. Neither falls back to the working directory.
 
 Service Guard trims and lowercases effect tags and allows only `create`,
 `update` and `label`. `run_write` takes a shallow copy of `details` for both
-records. The required `readback` callback receives the write result. An exception,
-`None` or `False` means verification failed (`ReadbackFailed`). Other return values
+records. The required `readback` callback receives the write result and must
+return a nonempty, truthy confirmation. Exceptions and all falsy values, including
+`None`, `False`, `{}`, `[]`, `0` and `""`, raise `ReadbackFailed`. Truthy results
 pass through unchanged. Pass `service_guard.NO_READBACK` only for adapters
 that perform their own verification. Both `WriteOutcomeUnknown` and
 `ReadbackFailed` expose the exception type without displaying the private

@@ -1,6 +1,6 @@
 import json
 import traceback
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock, call
 
 import pytest
 
@@ -149,7 +149,7 @@ def test_explicit_readback_required_before_write(guard, log, options):
     assert not log.exists()
 
 
-@pytest.mark.parametrize("value", [None, False])
+@pytest.mark.parametrize("value", [None, False, {}, [], 0, ""])
 def test_unconfirmed_readback_is_failure(guard, log, value):
     write = Mock(return_value="saved")
     verify = Mock(return_value=value)
@@ -162,8 +162,8 @@ def test_unconfirmed_readback_is_failure(guard, log, value):
     assert result["phase"] == "result" and result["result"] == "error"
 
 
-@pytest.mark.parametrize("value", [0, "", [], {}])
-def test_other_falsey_results_are_preserved(guard, value):
+def test_confirmed_readback_is_preserved(guard):
+    value = {"verified": True}
     assert guard.run_write("edit", account="sample", apply=True, preview=Mock(), write=Mock(),
                            readback=lambda saved: value) is value
 
@@ -188,3 +188,79 @@ def test_gmail_declarations_match_cli():
     assert set(commands) == {op.name for op in gmail_draft.OPERATIONS}
     for name, parser in commands.items():
         assert gmail_draft.GUARD.is_write(name) == ("--apply" in parser._option_string_actions)
+
+
+@pytest.mark.parametrize("command,effect,target", [
+    ("create", "create", "drafts"), ("reply", "create", "drafts"),
+    ("forward", "create", "drafts"), ("update", "update", "drafts"),
+    ("label", "label", "messages"), ("label", "label", "threads"),
+])
+def test_gmail_write_contract(command, effect, target, tmp_path, monkeypatch, capsys):
+    from test_gmail_drafts import Service, new_content, raw
+    from megaton_lib import gmail_client
+
+    service = Service()
+    client = object.__new__(gmail_client.GmailClient)
+    client._service = Mock(spec_set=["users"])
+    users = client._service.users.return_value
+    users.getProfile.side_effect = service.getProfile
+    users.drafts.return_value = Mock(wraps=service.drafts(), spec_set=["get", "create", "update"])
+    users.messages.return_value.get.side_effect = service.messages().get
+    monkeypatch.setattr(gmail_client, "GmailClient", lambda credentials: client)
+    monkeypatch.setattr(gmail_client, "load_draft_credentials_from_env", lambda **kwargs: None)
+    monkeypatch.setenv("MEGATON_MACHINE", "example")
+    monkeypatch.setenv("MEGATON_GMAIL_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
+    check = Mock(wraps=ServiceGuard.check_account)
+    monkeypatch.setattr(ServiceGuard, "check_account", staticmethod(check))
+
+    body = tmp_path / "body.txt"
+    body.write_text("Sample")
+    args = [command, "--apply"]
+    if effect == "label":
+        users.labels.return_value.list.return_value.execute.return_value = {"labels": []}
+        snapshots = [{"id": "m1", "labelIds": labels} for labels in ([], ["STARRED"])]
+        if target == "threads":
+            snapshots = [{"id": "t1", "messages": [m]} for m in snapshots]
+        resource = getattr(users, target).return_value
+        resource.get.side_effect = None
+        resource.get.return_value.execute.side_effect = snapshots
+        args += ["--thread-id" if target == "threads" else "--message-id", snapshots[0]["id"], "--star"]
+        expected = getattr(call, target)().modify(
+            userId="me", id=snapshots[0]["id"], body={"addLabelIds": ["STARRED"], "removeLabelIds": []})
+    else:
+        args += ["--body-file", str(body)]
+        if command in ("create", "forward"):
+            args += ["--to", "reader@example.com"]
+        if command in ("reply", "forward"):
+            args += ["--message-id", "m1"]
+        if command == "create":
+            args += ["--subject", "Sample"]
+        message = {"raw": ANY}
+        if command == "reply":
+            message["threadId"] = "thread-1"
+        expected = call.drafts().create(userId="me", body={"message": message})
+        if command == "update":
+            service.drafts_data["d1"] = {"id": "d1", "message": {
+                "id": "m1", "raw": raw(new_content().message), "labelIds": ["DRAFT"]}}
+            args += ["--draft-id", "d1", "--expected-fingerprint", client.get_draft("d1").fingerprint]
+            expected = call.drafts().update(userId="me", id="d1", body={"message": message})
+
+    assert gmail_draft.GUARD.operation(command).effects == (effect,)
+    users.reset_mock()
+    assert gmail_draft.main([*args, "--expected-email", "other@example.com"]) == 1
+    check.assert_called_once_with("other@example.com", service.account)
+    assert users.mock_calls == [call.getProfile(userId="me")]
+    capsys.readouterr()
+
+    users.reset_mock()
+    check.reset_mock()
+    assert gmail_draft.main([*args, "--expected-email", service.account]) == 0
+    check.assert_called_with(service.account, service.account)
+    assert json.loads(capsys.readouterr().out)["verified"]
+    reads = {"getProfile", "drafts", "drafts().get", "messages", "messages().get", "threads",
+             "threads().get", "labels", "labels().list", "labels().list().execute"}
+    if effect == "label":
+        reads.update({f"{target}().get().execute", f"{target}().modify().execute"})
+        resource.modify.return_value.execute.assert_called_once_with(num_retries=0)
+    writes = [entry for entry in users.mock_calls if entry[0] not in reads]
+    assert writes == [expected]

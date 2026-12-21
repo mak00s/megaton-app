@@ -78,7 +78,10 @@ class ServiceGuard:
 
     def run_write(self, name, *, account, apply, preview, write, readback, details=None,
                   record_result=True):
-        """Verify a single write. Use NO_READBACK only when the adapter verifies it."""
+        """Require a nonempty, truthy result from readback after a single write.
+
+        Use NO_READBACK only when the adapter verifies the write itself.
+        """
         if not self.is_write(name):
             raise ForbiddenOperationError(f"Not a write operation: {name}")
         if readback is not NO_READBACK and not callable(readback):
@@ -96,7 +99,7 @@ class ServiceGuard:
             if readback is not NO_READBACK:
                 failure = ReadbackFailed
                 result = readback(result)
-                if result is None or result is False:
+                if not result:
                     raise ValueError("Readback did not confirm the write")
         except Exception as exc:
             error = failure(exc)
