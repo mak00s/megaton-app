@@ -144,9 +144,20 @@ def test_drafts(run, mailbox):
     row, = result["items"]
     assert row["draft_id"] == "d1" and row["message_id"] == "m1" and row["updated_at"]
     assert row["to"] == "reader@example.com" and row["message_url"].endswith("/m1")
+    assert row["draft_url_unverified"] == "https://mail.google.com/mail/u/0/#drafts?compose=m1"
+    assert row["url"] == row["thread_url"] == "https://mail.google.com/mail/#all/t1"
     users.drafts.return_value.list.assert_called_once_with(userId="me", q="subject:test", maxResults=5)
     for granted in (api.SCOPES_DETECT, api.SCOPES_DRAFT):
         api._require_gmail_scopes(granted, api.SCOPES_DETECT, draft_read=True)
+
+
+def test_draft_url_authuser(run):
+    result, _ = run("drafts", "--url-authuser")
+    row, = result["items"]
+    assert row["draft_url_unverified"] == "https://mail.google.com/mail/u/0/?authuser=reader%40example.com#drafts?compose=m1"
+    assert row["thread_url"] == "https://mail.google.com/mail/?authuser=reader%40example.com#all/t1"
+    message, _ = run("message", "--message-id", "m1")
+    assert "draft_url_unverified" not in message
 
 
 def test_scope_error(run, monkeypatch):

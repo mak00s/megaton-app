@@ -4,6 +4,9 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Add `draft_url_unverified` to Gmail draft results and report
+  `signature_check` as `not_configured`, `ok` or `missing` when composing drafts.
+
 - Add optional quoted replies, HTML composition, signature warnings and
   forwarding to Gmail drafts. List existing labels and preview or apply
   changes to one message or thread with readback and per-message undo commands.

@@ -833,7 +833,8 @@ def test_cli_reply_modes_are_mutually_exclusive():
     assert caught.value.code == 2
 
 
-def test_cli_preview_apply_get_verify_and_update(cli_setup, tmp_path, capsys):
+def test_cli_preview_apply_get_verify_and_update(cli_setup, tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("MEGATON_GMAIL_SIGNATURE", raising=False)
     client, service = cli_setup
     body = tmp_path / "body.txt"
     body.write_text("Private reply")
@@ -841,6 +842,8 @@ def test_cli_preview_apply_get_verify_and_update(cli_setup, tmp_path, capsys):
     assert cli.main(command) == 0
     preview = json.loads(capsys.readouterr().out)
     assert not preview["applied"] and not preview["verified"]
+    assert preview["draft_url_unverified"] is None
+    assert preview["signature_check"] == "not_configured" and "warnings" not in preview
     assert not service.writes
     expected = tmp_path / "expected.json"
     expected.write_text(json.dumps(preview))
@@ -849,11 +852,16 @@ def test_cli_preview_apply_get_verify_and_update(cli_setup, tmp_path, capsys):
     assert "writing once" in output.err
     result = json.loads(output.out)
     assert result["verified"] and "Private reply" not in output.out
+    draft_url = "https://mail.google.com/mail/u/0/#drafts?compose=message-1"
+    assert result["draft_url_unverified"] == draft_url
+    assert result["signature_check"] == "not_configured" and "warnings" not in result
     assert cli.main(["verify", "--draft-id", result["draft_id"], "--expected-json", str(expected)]) == 0
-    assert json.loads(capsys.readouterr().out)["verified"]
+    verified = json.loads(capsys.readouterr().out)
+    assert verified["verified"] and verified["draft_url_unverified"] == draft_url
     body_output = tmp_path / "export.txt"
     assert cli.main(["get", "--draft-id", result["draft_id"], "--body-output", str(body_output)]) == 0
     observed = json.loads(capsys.readouterr().out)
+    assert observed["draft_url_unverified"] == draft_url
     assert body_output.stat().st_mode & 0o777 == 0o600
     attachment = tmp_path / "report.pdf"
     attachment.write_bytes(b"PDF")
@@ -863,7 +871,8 @@ def test_cli_preview_apply_get_verify_and_update(cli_setup, tmp_path, capsys):
     assert not json.loads(capsys.readouterr().out)["applied"]
     assert len(service.writes) == 1
     assert cli.main([*command, "--apply"]) == 0
-    assert json.loads(capsys.readouterr().out)["verified"]
+    updated = json.loads(capsys.readouterr().out)
+    assert updated["verified"] and updated["draft_url_unverified"].endswith("#drafts?compose=message-2")
     assert len(service.writes) == 2
     assert preview["thread_url"] and result["message_url"] and observed["url"]
     log = (tmp_path / "audit.jsonl").read_text()
@@ -1055,6 +1064,7 @@ def test_quote_formats_and_signature(cli_setup, tmp_path, capsys, locale, source
     output = capsys.readouterr()
     result = json.loads(output.out)
     assert result["verified"] and result["warnings"] == ["expected_signature_missing"]
+    assert result["signature_check"] == "missing"
     assert "Hidden" not in output.out + output.err + (tmp_path / "audit.jsonl").read_text()
     msg = client.get_draft(result["draft_id"]).content.message
     text = msg.get_body(("plain",)).get_content().replace("\r\n", "\n")
@@ -1080,12 +1090,14 @@ def test_html_create_and_signature_update(cli_setup, tmp_path, capsys, monkeypat
     assert cli.main([*args, "--expect-signature", "Other", "--expect-signature", "Sample", "--apply"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert "warnings" not in result and result["verified"]
+    assert result["signature_check"] == "ok" and result["draft_url_unverified"].endswith("compose=message-1")
     msg = client.get_draft(result["draft_id"]).content.message
     assert "Sample" in msg.get_body(("plain",)).get_content()
     assert "<div>Sample</div>" in msg.get_body(("html",)).get_content()
     assert cli.main(["update", "--draft-id", result["draft_id"], "--expected-fingerprint",
                      result["fingerprint"], "--cc", "copy@example.com"]) == 0
-    assert json.loads(capsys.readouterr().out)["warnings"] == ["expected_signature_missing"]
+    update = json.loads(capsys.readouterr().out)
+    assert update["signature_check"] == "missing" and update["warnings"] == ["expected_signature_missing"]
     assert len(service.writes) == 1
 
 
@@ -1108,6 +1120,7 @@ def test_forward(cli_setup, tmp_path, capsys, omit):
     output = capsys.readouterr()
     result = json.loads(output.out)
     assert result["verified"] and result["subject"] == "Fwd: Test" and result["warnings"]
+    assert result["signature_check"] == "missing" and result["draft_url_unverified"].endswith("compose=message-1")
     assert result["to"] == ["new@example.com"] and not result["cc"] and not result["bcc"]
     assert not result["in_reply_to"] and not result["references"]
     assert len(service.writes) == 1 and "threadId" not in service.writes[0][1]["body"]["message"]
@@ -1140,3 +1153,15 @@ def test_signature_tail_and_quote_boundary():
     msg.set_content("Early\n1\n2\n3\n4\nSigned\n\n> Quoted")
     assert not module.signature_missing(msg, ["Signed"])
     assert module.signature_missing(msg, ["Early", "Quoted"])
+
+
+def test_failed_update_does_not_link_previous_message(cli_setup, tmp_path, capsys):
+    client, service = cli_setup
+    saved = save(client)
+    body = tmp_path / "body.txt"
+    body.write_text("New text")
+    service.fail_write = True
+    assert cli.main(["update", "--draft-id", saved["draft_id"], "--expected-fingerprint",
+                     saved["fingerprint"], "--body-file", str(body), "--apply"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["applied"] is None and result["draft_url_unverified"] is None

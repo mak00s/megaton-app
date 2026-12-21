@@ -166,10 +166,20 @@ def _read(client, args):
     return row
 
 
-def _add_urls(row, account):
+def _add_urls(row, account, *, draft=False):
     root = "https://mail.google.com/mail/"
-    if account:
-        root += "?" + urlencode({"authuser": account})
+    query = "?" + urlencode({"authuser": account}) if account else ""
+    if draft:
+        message_id = row.get("message_id")
+        # A failed update may retain the pre-write ID. Only a comparison
+        # mismatch still has a freshly read active draft.
+        active = all(error.startswith("mismatch:") for error in row.get("errors", []))
+        row["draft_url_unverified"] = (
+            root + "u/0/" + query + "#drafts?compose=" + quote(message_id, safe="")
+            if message_id and row.get("draft_id") and active
+            else None
+        )
+    root += query
     for key in ("message", "thread"):
         identifier = row.get(key + "_id")
         row[key + "_url"] = root + "#all/" + quote(identifier, safe="") if identifier else None
@@ -275,8 +285,13 @@ def _run(args):
         base.update(draft_id=draft.id, message_id=draft.message_id, fingerprint=draft.fingerprint)
     signatures = args.expect_signature or [os.getenv("MEGATON_GMAIL_SIGNATURE", "")]
     signatures = [value for value in signatures if value.strip()]
-    if signatures and signature_missing(content.message, signatures):
+    if not signatures:
+        base["signature_check"] = "not_configured"
+    elif signature_missing(content.message, signatures):
+        base["signature_check"] = "missing"
         base["warnings"] = ["expected_signature_missing"]
+    else:
+        base["signature_check"] = "ok"
     if not args.apply:
         return {**base, **content.summary()}
     audit(args, {**base, **content.summary()}, before_write=True)
@@ -314,9 +329,9 @@ def main(argv=None) -> int:
                 result.update(exc.result())
     audit(args, result, exception=exception)
     authuser = result.get("account") if args.url_authuser else None
-    _add_urls(result, authuser)
+    _add_urls(result, authuser, draft=args.command in ("create", "reply", "forward", "get", "update", "verify"))
     for item in result.get("items", []):
-        _add_urls(item, authuser)
+        _add_urls(item, authuser, draft=args.command == "drafts")
     result = {"account": None, "draft_id": None, "message_id": None, "thread_id": "",
               "fingerprint": None, "sender": [], "to": [], "cc": [], "bcc": [],
               "subject": "", "in_reply_to": "", "references": "",
