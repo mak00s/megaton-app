@@ -583,17 +583,20 @@ appPropertiesを管理者が確認する。cleanup失敗は `ok=false`。共有�
 | `parse_email_list(value)` | comma / semicolon / newline 区切りの宛先文字列を list 化 |
 | `GmailClient.create_draft(sender=, to=, subject=, body_text=, cc=None, bcc=None)` | Gmail draft を作成。Bcc は Gmail が送信するまで draft MIME に保持される |
 
-#### Draft-Only Reply and Update
+#### Gmail の認証と下書き操作
 
-通常メールも含め、対象IDを明示した下書き操作だけを扱う。送信・自動返信・監視は提供しない。
+通常メールの検索・取得、下書き操作、選択したメールのラベル変更を扱う。送信・自動返信・監視は提供しない。
 認証は authorized-user OAuth のみ。サービスアカウント/ADC は拒否する。
-`SCOPES_REPLY` は `gmail.readonly` + `gmail.compose`。CLIでこれを要求するのは`reply`のみ。
-`create/get/update/verify` は `SCOPES_DRAFT` (composeのみ) を要求し、既存のcompose-only
-tokenをそのまま利用できる。既に付与されたscopeをこの選択で取り消すわけではない。
+`SCOPES_REPLY` は `gmail.readonly` + `gmail.compose`。`reply` と `forward` に必要。
+`create/update` は `SCOPES_DRAFT` (gmail.compose)、`search/message/thread/attachment` は
+`SCOPES_DETECT` (gmail.readonly) が必要。`drafts/get/verify` は Gmail v1 の
+`users.drafts.list` と `users.drafts.get` の定義に従い gmail.readonly または
+gmail.compose を受け付ける。scope 情報のない旧 token では drafts は readonly、
+get/verify は従来の compose を指定する。既に付与されたscopeをこの選択で取り消すわけではない。
 token JSONにscopeが記録されている場合、必要な操作のscopeを満たすか確認し、記録された
 scopeのままrefreshする。既存の`gmail.modify`（または`https://mail.google.com/`）は
 readonly/composeを包含するものとして扱う。権限不足はrefresh前に停止し、refresh応答に
-granted scopesがある場合も検証する。scope情報のない旧tokenは従来通り要求scopeで読み込む。
+granted scopesがある場合も検証する。scope情報のない旧tokenは `label` の場合は拒否し、既存操作では従来通り要求scopeで読み込む。
 tokenの書き戻し・自動再認可はしない。
 compose 自体は送信可能な
 OAuth scope であり、「下書き専用」は実装の制限であってトークンの権限制限ではない。
@@ -602,8 +605,11 @@ OAuth scope であり、「下書き専用」は実装の制限であってト�
 |---|---|
 | `load_draft_credentials_from_env(env_prefix="", scopes=None)` | 明示した token JSON/path のみ。既定scopeは既存のcompose。環境変数は下表と共通 |
 | `client.assert_account(expected_email)` | `users.getProfile` の実メールアドレスと照合。不一致は停止 |
-| `GmailDraftContent.new(sender=, to=, subject=, body_text=, cc=None, bcc=None, attachments=None)` | 書き込みのない新規MIME組み立て |
-| `client.prepare_reply(message_id, expected_email=, body_text=, reply_all=True, self_aliases=(), attachments=None)` | `GmailDraftContent` を返す。元メール取得のみ。既定は全員返信 |
+| `GmailDraftContent.new(sender=, to=, subject=, body_text=None, body_html=None, cc=None, bcc=None, attachments=None)` | 書き込みのない新規MIME組み立て |
+| `client.prepare_reply(message_id, expected_email=, body_text=None, body_html=None, quote=False, quote_locale="ja", reply_all=True, self_aliases=(), attachments=None)` | `GmailDraftContent` を返す。元メール取得のみ。既定は全員返信 |
+| `client.prepare_forward(message_id, expected_email=, to=, body_text=None, body_html=None, attachments=None, include_attachments=True)` | 転送用の新規下書きの MIME を返す |
+| `client.list_labels()` | 既存ラベルの id、name、type |
+| `client.change_labels(expected_email=, message_id=None, thread_id=None, add=(), remove=(), archive=False, unarchive=False, apply=False)` | 1 件の変更計画。apply 時は変更と再取得検証 |
 | `client.create_reply_draft(message_id, expected_email=, **reply_options)` | 作成と再取得検証。構造化結果を返す |
 | `client.get_draft(draft_id)` | `DRAFT` ラベルを確認して `GmailDraft(id, message_id, content, fingerprint)` を返す。content.message は本文を含むMIME |
 | `content.updated(body_text=None, body_html=None, to=None, cc=None, bcc=None, subject=None, attachments=None)` | コピーを編集。Noneは保持、空listはクリア。body_htmlは既存HTML本文を置換しplain本文を再生成 |
@@ -639,16 +645,96 @@ HTMLは実行・外部取得・サニタイズしない。CSSによる見た目�
 署名・暗号化・埋め込みメール等の複雑なMIME更新は拒否する。
 fingerprintは取得後の変更検知であり、Gmail UIとの同時編集を原子的に防ぐロックではない。
 
-CLI: `python -m megaton_lib.gmail_draft {create,reply,get,update,verify} --help`
+CLI: `python -m megaton_lib.gmail_draft {create,reply,get,update,verify,search,message,thread,attachment,drafts,forward,label,labels} --help`
 
-- `create/reply/update`: 既定preview。`--apply`時だけ書く。APIの読み取りやtoken refreshはpreviewでも発生する。
+- `create/reply/update/forward/label`: 既定preview。`--apply`時だけ書く。APIの読み取りやtoken refreshはpreviewでも発生する。
 - 共通: `--account <alias|email>`で既存ストアtokenと本人確認メールを指定できる。account指定時はtokenの環境変数よりストアを優先する。`--expected-email` / `GMAIL_DRAFT_EXPECTED_EMAIL`はストアのメールより優先する。account未指定時は従来のtoken環境変数と本人確認メールが必須。`--format json|text` (既定json)。
-- `reply`: `--message-id`, `--body-file` 必須。既定は全員返信（元To/CCを継承、自分と重複を除外）。`--reply-all` は明示指定として維持。`--sender-only` でReply-To（なければFrom）のみに返信し、元To/CCは継承しない。両フラグは排他。`--self-alias`, `--attach` に対応。Pythonでも `reply_all=False` で送信者のみを選択できる。
-- `create`: `--to`, `--subject`, `--body-file` 必須。`--cc`, `--bcc`, `--attach` に対応。
+- `reply`: `--message-id` と本文が必須。既定は全員返信（元To/CCを継承、自分と重複を除外）。`--reply-all` は明示指定として維持。`--sender-only` でReply-To（なければFrom）のみに返信し、元To/CCは継承しない。両フラグは排他。`--self-alias`, `--attach` に対応。Pythonでも `reply_all=False` で送信者のみを選択できる。
+- `create`: `--to`, `--subject` と本文が必須。`--cc`, `--bcc`, `--attach` に対応。
 - `update`: `--draft-id`, `--expected-fingerprint` 必須。`--attach`は置換、`--clear-attachments`は削除。
   排他的な`--body-file` / `--body-html-file`、`--to`, `--cc`, `--bcc`, `--clear-cc`, `--clear-bcc`に対応。thread所属の件名変更は拒否。
 - `get`: `--draft-id` 必須。`--body-output`で本文を明示exportできる。新規ファイルのみ、0600。既定はplain優先、HTMLのみならHTML本文を保存。`--body-format plain|html`で取得表現を限定でき、存在しなければ停止する。
 - `verify`: `--draft-id`, `--expected-json` 必須。preview/get/作成/更新の保存JSONを期待値とする。
+
+#### 本文・引用・転送
+
+`python -m megaton_lib.gmail_draft` に次の引数を続ける。例はすべてプレビュー。
+
+```bash
+create --to reader@example.com --subject Report --body-html-file report.html
+reply --message-id m1 --body-file reply.txt --quote --quote-locale ja
+forward --message-id m1 --to reader@example.com --body-html-file note.html --no-attachments --attach report.pdf
+```
+
+- 本文は UTF-8 の `--body-file` と `--body-html-file` のどちらか一方。HTML から update と同じ方法で text/plain を作る。create と reply は本文必須。forward の添え書きは省略できる。
+- reply の `--quote` は元の日時と From に続けて本文を引用する。日時行は `--quote-locale ja|en`（既定 ja）。plain では各行に `> ` を付け、HTML では `div.gmail_quote` 内の `blockquote.gmail_quote` に元の HTML またはエスケープした plain を入れる。返信に元の添付は付けない。
+- 引用・転送では、元メールの HTML を許可した要素・属性だけで再構築する。スクリプト、スタイル、埋め込み要素、フォーム、イベント属性、危険な URL は除く。CID 画像は代替テキストに置き換える。
+- `</head>` や `<body>` が省略されても本文を残す。元の表示文字が整形ですべて失われる場合は、元メールの text/plain を HTML 用にエスケープして使う。代替になる本文がなければ下書きの書き込み前に停止する。
+- `multipart/related` の本文は `start` が指す Content-ID のパートから取得する。指定がない場合や一致するパートがない場合は先頭を使う。ほかのパートは HTML やテキストでも関連ファイルとして扱い、転送時に `--no-attachments` を付けると除外する。
+- 外部画像の HTTP / HTTPS 参照は残す。CLI は画像を取得しないが、下書きを開いたときに外部へ通信する場合がある。
+- forward は `--message-id` と新しい `--to` が必須。返信用ヘッダーやスレッド ID を付けず、既存の Fwd: を重ねない。転送見出しに元の From、Date、Subject、To、Cc と本文を含むため、転送先への開示範囲を確認する。元のファイルとインライン画像は通常添付として引き継ぐ。`--no-attachments` で元の添付を外せる。`--attach` で指定した追加分は残る。複合 MIME の添付など安全に複製できないものは停止する。
+- create、reply、update、forward は `--expect-signature` のいずれかの文字列を、引用を除く末尾の空行以外の 5 行で探す。指定がなければ `MEGATON_GMAIL_SIGNATURE` を使う。結果の `signature_check` は両方未設定なら `not_configured`（確認なし）、見つかれば `ok`、見つからなければ `missing`。`missing` の場合だけ `warnings` に `expected_signature_missing` を返し、処理は続ける。既存本文の引用判定には Gmail の引用クラス、blockquote、行頭の引用記号や見出しを使う。
+
+#### Gmail のラベル
+
+```bash
+labels
+label --message-id m1 --add Review --star --read
+label --thread-id t1 --remove Label_1 --archive
+```
+
+- `labels` は `items` に名前・ID・種別を返す。Gmail v1 の `users.labels.list` は gmail.labels でも使えるが、本人照合の `users.getProfile` も必要なため CLI は gmail.metadata、gmail.readonly、gmail.modify または既存のフルアクセスを受け付ける。
+- `label` はプレビューも含め `gmail.modify` が必要。Gmail v1 の `users.messages.modify` と `users.threads.modify` はこの権限または既存の `https://mail.google.com/` に限られる。gmail.labels、gmail.readonly、gmail.compose の組み合わせでは変更できない。権限が不足しても再同意や追加は行わない。
+- 対象は `--message-id` か `--thread-id` の一方。`--add` / `--remove` は繰り返し可能。既存ユーザーラベルの名前または ID と STARRED、UNREAD、IMPORTANT に限る。未登録・曖昧な指定・追加と解除の競合は拒否する。ラベルは作成しない。
+- `--star` / `--unstar` は STARRED の追加・解除、`--read` / `--unread` は UNREAD の解除・追加。INBOX は `--archive` / `--unarchive` による解除・追加のみ。TRASH、SPAM、DRAFT、SENT など、ほかのシステムラベルは変更不可。
+- `before` はメッセージ別の現在値、`add` / `remove` は要求した ID、`changes` は元の状態との差分。`--apply` は一度だけ変更し、`after` を取得して全メッセージを検証する。対象構成や指定外のラベルが変わった場合も検証失敗とする。`label_differences` にメッセージごとに予定外の追加（`added`）と解除（`removed`）のラベル名を返す。結果不明や検証失敗では再実行せず現状を確認する。
+- `undo_commands` は変更前の状態に戻すためのメッセージ別プレビュー。すでに希望の状態だったラベルは含めない。現在の状態と差分を確認してから必要なコマンドにだけ `--apply` を付ける。同時編集を防ぐロックはない。
+
+#### Gmail の検索と取得
+
+`python -m megaton_lib.gmail_draft` の後に次の引数を指定する。認証は上記の共通設定を使う。
+
+| 引数の例 | 結果 |
+|---|---|
+| `search --query "from:author@example.com" --by message --max 20` | `items` に id、message_id、thread_id、date、from、to、subject、labels、has_attachments。本文の抜粋は `--snippet` 指定時だけ。悪意のある内容も含み得るため取り扱いに注意する |
+| `message --message-id m1 --body-output body.txt --body-format plain` | From、To、Cc、Date、Subject、RFC Message-ID（`rfc_message_id`）、ラベル、添付一覧、本文の有無と長さ |
+| `thread --thread-id t1 --body-output-dir bodies` | `items` に message と同じ要約。指定時だけ新規ディレクトリ（0700）内に連番で本文を保存。本文のない行は保存を省略 |
+| `attachment --message-id m1 --attachment-id a1 --output report.pdf` | 保存したバイト数 `size` と `sha256`。`--attachment-id` の代わりに `--filename report.pdf` でも選べる。同名など一意に選べない場合は添付一覧を返して停止 |
+| `drafts --query "subject:report" --max 10` | `items` に draft_id、message_id、thread_id、subject、to、cc、updated_at。検索式は省略可。更新時刻には Gmail が返す `internalDate`（ミリ秒）を使用し、編集時刻との一致は保証しない。draft_id で get した最新の fingerprint を update に渡す |
+
+search と drafts は 1 ページずつ取得する。`--max` は 1〜100（既定 20）。
+`next_page_token` があれば同じ条件に `--page-token` を追加する。search の `--by thread` は
+スレッド ID を id に使い、末尾のメッセージから日時・ヘッダー・抜粋を、全メッセージからラベルと添付有無を取得する。
+一覧の各結果について詳細取得の API 呼び出しが発生する。
+
+新しい取得コマンドのヘッダーは Gmail が返した文字列。添付は filename、mime_type、size、attachment_id
+（埋め込みデータなら null）。保存先に添付名を使わない。`has_body` と `body_length` は添付を除いた
+plain/html パートの有無と合計バイト数。`body_parts` に形式別のサイズを返す。
+引用・転送と message、thread、get の本文保存には、ファイル名がなく Content-Disposition が未指定または inline の text/plain・text/html だけを使う。ファイル名付きの inline テキストは添付として扱う。
+本文は既定では保存せず、端末にも出さない。message は `--body-output`、thread は
+`--body-output-dir` 指定時に plain 優先で HTML にフォールバックする。message は
+`--body-format plain|html` で形式を限定できる。本文・添付の保存はすべて新規ファイル（0600）限定。
+HTML は未加工のため、信頼できない内容として扱う。
+
+全コマンドの結果と一覧の各行に `thread_url`、`message_url` と `url`（スレッド優先）を追加。
+Gmail の `#all/<ID>` を使用し、下書き編集画面を直接開く保証はない。
+下書きの結果と drafts の各行には `draft_url_unverified`（`https://mail.google.com/mail/u/0/#drafts?compose=<下書きの message.id>`）も返す。この形式は実際の Gmail では未確認。
+作成前のプレビューなど ID がない場合は null。`--url-authuser` を明示した場合だけ URL にアカウントを含める。
+
+#### Gmail CLI の監査ログ
+
+既定は `~/.local/state/megaton/gmail-audit.jsonl`。`MEGATON_GMAIL_AUDIT_LOG` で変更し、
+値が `off` のときだけ無効。専用ディレクトリ（0700）とファイル（0600）を使用し、
+既存の公開範囲が広い場合は拒否する。追記は O_APPEND と排他ロックを使用する。
+日時、ホスト、呼び出し元（`MEGATON_CALLER` または cwd）、操作、アカウント、apply、
+各 ID、件名、宛先、検索式、結果、例外型、件数を記録する。一覧は行ごとのメタデータも含む。
+返信・転送は元メッセージ ID、label は追加・解除する ID とメッセージ別の差分、適用・検証状態も記録する。本文・引用・抜粋・添付データ・トークンは記録しない。ログ自体は機密として保管する。
+
+`--apply` は書き込み前に `phase=before_write` を同期保存できなければ停止する。
+この行の ok は事前記録の成功だけを示す。全操作の終了時に `phase=result` を追記する。
+読み取りや終了時の記録失敗は標準エラーに警告し、結果を保持する。書き込みを自動再試行しない。
+
+#### 下書きの出力
 
 JSON契約 `schema_version="gmail-draft/v1"`:
 `ok`, `exit_code`, `action`, `applied`, `verified`, `account`, `draft_id`, `message_id`,
@@ -670,7 +756,10 @@ CLIと保存後readbackでは `errors=["draft_not_active"]`、`verified=false`�
 検査は取得時点の状態であり、直後の送信を防ぐロックではない。
 `verify_draft_summary` は取得済みスナップショットの比較のみ。現在の状態の検証は
 `verify_draft` またはCLI `verify` で再取得する。
-書き込みタイムアウトも自動再試行しない。exit 0=要求した処理成功、1=処理/検証失敗、
+下書きの作成・更新とメッセージ・スレッドのラベル変更は、認証後に送信する HTTP リクエストを 1 回に制限する。
+書き込み専用の通信処理で httplib2 の切断時再送、リダイレクト、認証エラー後の再送を抑止し、googleapiclient の `num_retries=0` を指定する。読み取りの再試行設定は変えない。
+応答が届かなかった場合でも作成済みの可能性がある。`applied=null` なら `drafts` で作成状況を確認し、更新は `get`、ラベル変更は対象の現状を確認してから再操作を判断する。
+exit 0=要求した処理成功、1=処理/検証失敗、
 2=argparse引数エラー（JSON契約の対象外）。`verified=true`は送信や受信者への配送を意味しない。
 既存`create_draft()`は返却互換のため生のGmail応答のままで、自動再取得検証はしない。
 このAPIもFromとOAuthアカウントを照合するため、送信元エイリアスは未対応。

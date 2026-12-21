@@ -15,7 +15,8 @@ class _Execute:
     def __init__(self, response):
         self.response = response
 
-    def execute(self):
+    def execute(self, *, num_retries=0):
+        assert num_retries == 0
         return self.response
 
 

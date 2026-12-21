@@ -4,6 +4,26 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Preserve Gmail reply and forward text when HTML omits the head end tag.
+  Fall back to plain text or stop if filtering removes all visible text.
+  Use the selected multipart/related root so related files stay out of the body.
+
+- Prevent automatic Gmail write replays after disconnects. Exclude named
+  inline attachments from quoted, forwarded and exported bodies, filter
+  HTML in message history and flag unexpected label changes on readback.
+
+- Add `draft_url_unverified` to Gmail draft results and report
+  `signature_check` as `not_configured`, `ok` or `missing` when composing drafts.
+
+- Add optional quoted replies, HTML composition, signature warnings and
+  forwarding to Gmail drafts. List existing labels and preview or apply
+  changes to one message or thread with readback and per-message undo commands.
+
+- Add Gmail CLI search, message, thread, attachment and draft listing commands,
+  private body and attachment exports, optional account-aware Gmail links and
+  a private JSONL audit log. Draft writes require a successful audit entry
+  before applying unless logging is explicitly disabled.
+
 - Add `megaton_lib.page_ledger` for shared page metadata, manual report ordering
   and language-specific views. Reports read displayed strings and never
   rewrite cells entered by people. Saves require the original snapshot,

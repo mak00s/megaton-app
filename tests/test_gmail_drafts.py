@@ -28,7 +28,8 @@ class Request:
     def __init__(self, callback):
         self.callback = callback
 
-    def execute(self):
+    def execute(self, *, num_retries=0):
+        assert num_retries == 0
         return self.callback()
 
 
@@ -100,6 +101,11 @@ class Service:
         value["labelIds"] = ["DRAFT"]
         self.drafts_data[draft_id] = {"id": draft_id, "message": value}
         return {"id": draft_id, "message": {"id": value["id"]}}
+
+
+@pytest.fixture(autouse=True)
+def isolate_audit(monkeypatch, tmp_path):
+    monkeypatch.setenv("MEGATON_GMAIL_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
 
 
 @pytest.fixture
@@ -828,7 +834,8 @@ def test_cli_reply_modes_are_mutually_exclusive():
     assert caught.value.code == 2
 
 
-def test_cli_preview_apply_get_verify_and_update(cli_setup, tmp_path, capsys):
+def test_cli_preview_apply_get_verify_and_update(cli_setup, tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("MEGATON_GMAIL_SIGNATURE", raising=False)
     client, service = cli_setup
     body = tmp_path / "body.txt"
     body.write_text("Private reply")
@@ -836,6 +843,8 @@ def test_cli_preview_apply_get_verify_and_update(cli_setup, tmp_path, capsys):
     assert cli.main(command) == 0
     preview = json.loads(capsys.readouterr().out)
     assert not preview["applied"] and not preview["verified"]
+    assert preview["draft_url_unverified"] is None
+    assert preview["signature_check"] == "not_configured" and "warnings" not in preview
     assert not service.writes
     expected = tmp_path / "expected.json"
     expected.write_text(json.dumps(preview))
@@ -844,11 +853,16 @@ def test_cli_preview_apply_get_verify_and_update(cli_setup, tmp_path, capsys):
     assert "writing once" in output.err
     result = json.loads(output.out)
     assert result["verified"] and "Private reply" not in output.out
+    draft_url = "https://mail.google.com/mail/u/0/#drafts?compose=message-1"
+    assert result["draft_url_unverified"] == draft_url
+    assert result["signature_check"] == "not_configured" and "warnings" not in result
     assert cli.main(["verify", "--draft-id", result["draft_id"], "--expected-json", str(expected)]) == 0
-    assert json.loads(capsys.readouterr().out)["verified"]
+    verified = json.loads(capsys.readouterr().out)
+    assert verified["verified"] and verified["draft_url_unverified"] == draft_url
     body_output = tmp_path / "export.txt"
     assert cli.main(["get", "--draft-id", result["draft_id"], "--body-output", str(body_output)]) == 0
     observed = json.loads(capsys.readouterr().out)
+    assert observed["draft_url_unverified"] == draft_url
     assert body_output.stat().st_mode & 0o777 == 0o600
     attachment = tmp_path / "report.pdf"
     attachment.write_bytes(b"PDF")
@@ -858,8 +872,17 @@ def test_cli_preview_apply_get_verify_and_update(cli_setup, tmp_path, capsys):
     assert not json.loads(capsys.readouterr().out)["applied"]
     assert len(service.writes) == 1
     assert cli.main([*command, "--apply"]) == 0
-    assert json.loads(capsys.readouterr().out)["verified"]
+    updated = json.loads(capsys.readouterr().out)
+    assert updated["verified"] and updated["draft_url_unverified"].endswith("#drafts?compose=message-2")
     assert len(service.writes) == 2
+    assert preview["thread_url"] and result["message_url"] and observed["url"]
+    log = (tmp_path / "audit.jsonl").read_text()
+    assert "Private reply" not in log
+    rows = [json.loads(line) for line in log.splitlines()]
+    assert [row["operation"] for row in rows if row["phase"] == "result"] == [
+        "reply", "reply", "verify", "get", "update", "update"]
+    assert [row["operation"] for row in rows if row["phase"] == "before_write"] == ["reply", "update"]
+    assert rows[-1]["draft_id"] == result["draft_id"] and rows[-1]["apply"]
 
 
 def test_cli_needs_account_and_rejects_send(cli_setup, monkeypatch, capsys):
@@ -1020,3 +1043,317 @@ def test_saved_summary_without_new_body_keys_still_verifies():
     changed = deepcopy(summary)
     changed["body_parts"][1]["content_id"] = "<other@example>"
     assert not gc.verify_draft_summary(draft, expected=changed)["verified"]
+
+
+@pytest.mark.parametrize("locale", ["ja", "en"])
+@pytest.mark.parametrize("source_html", [False, True])
+def test_quote_formats_and_signature(cli_setup, tmp_path, capsys, locale, source_html):
+    client, service = cli_setup
+    source = service.source
+    source["Date"] = "Mon, 05 Jan 2026 10:00:00 +0900"
+    source.set_content("Hidden <text>\n\nLast line")
+    if source_html:
+        source.add_alternative('<p>Hidden <b>text</b></p><img src="cid:pic">', subtype="html")
+        source.get_payload()[1].add_related(b"image", maintype="image", subtype="png", cid="<pic>")
+    body = tmp_path / "body.html"
+    body.write_text("<div>Answer</div><div>Sample</div>")
+    args = ["reply", "--message-id", "source", "--body-html-file", str(body), "--quote",
+            "--expect-signature", "Hidden", "--apply"]
+    if locale == "en":
+        args += ["--quote-locale", locale]
+    assert cli.main(args) == 0
+    output = capsys.readouterr()
+    result = json.loads(output.out)
+    assert result["verified"] and result["warnings"] == ["expected_signature_missing"]
+    assert result["signature_check"] == "missing"
+    assert "Hidden" not in output.out + output.err + (tmp_path / "audit.jsonl").read_text()
+    msg = client.get_draft(result["draft_id"]).content.message
+    text = msg.get_body(("plain",)).get_content().replace("\r\n", "\n")
+    html = msg.get_body(("html",)).get_content()
+    assert "Answer" in text and "Sample" in text and "> Hidden <text>\n> \n> Last line" in text
+    if locale == "ja":
+        assert "2026年1月5日(月) 10:00" in text and "2026年1月5日(月) 10:00" in html
+    else:
+        assert "On Mon, 05 Jan 2026" in text and " wrote:" in text
+    assert '<div class="gmail_quote">' in html and '<blockquote class="gmail_quote">' in html
+    assert ("<b>text</b>" if source_html else "&lt;text&gt;") in html
+    assert "cid:" not in html and not result["attachments"]
+
+
+def test_html_create_and_signature_update(cli_setup, tmp_path, capsys, monkeypatch):
+    client, service = cli_setup
+    monkeypatch.setenv("MEGATON_GMAIL_SIGNATURE", "Missing")
+    body = tmp_path / "body.html"
+    body.write_text("<p>Example</p><div>Sample</div>")
+    args = ["create", "--to", "other@example.com", "--subject", "Test", "--body-html-file", str(body)]
+    with pytest.raises(SystemExit):
+        cli.create_parser().parse_args([*args, "--body-file", "other.txt"])
+    assert cli.main([*args, "--expect-signature", "Other", "--expect-signature", "Sample", "--apply"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert "warnings" not in result and result["verified"]
+    assert result["signature_check"] == "ok" and result["draft_url_unverified"].endswith("compose=message-1")
+    msg = client.get_draft(result["draft_id"]).content.message
+    assert "Sample" in msg.get_body(("plain",)).get_content()
+    assert "<div>Sample</div>" in msg.get_body(("html",)).get_content()
+    assert cli.main(["update", "--draft-id", result["draft_id"], "--expected-fingerprint",
+                     result["fingerprint"], "--cc", "copy@example.com"]) == 0
+    update = json.loads(capsys.readouterr().out)
+    assert update["signature_check"] == "missing" and update["warnings"] == ["expected_signature_missing"]
+    assert len(service.writes) == 1
+
+
+@pytest.mark.parametrize("omit", [True, False])
+def test_forward(cli_setup, tmp_path, capsys, omit):
+    client, service = cli_setup
+    source = service.source
+    source["Date"] = "Mon, 05 Jan 2026 10:00:00 +0900"
+    source.replace_header("Subject", "Fwd: Test" if omit else "Test")
+    source.add_attachment(b"original", maintype="application", subtype="pdf", filename="old.pdf")
+    extra = tmp_path / "new.txt"
+    extra.write_text("extra")
+    args = ["forward", "--message-id", "src", "--to", "new@example.com",
+            "--attach", str(extra), "--expect-signature", "Original"]
+    if omit:
+        args += ["--no-attachments", "--body-file", str(extra)]
+    assert cli.main(args) == 0
+    assert not service.writes and not json.loads(capsys.readouterr().out)["applied"]
+    assert cli.main([*args, "--apply"]) == 0
+    output = capsys.readouterr()
+    result = json.loads(output.out)
+    assert result["verified"] and result["subject"] == "Fwd: Test" and result["warnings"]
+    assert result["signature_check"] == "missing" and result["draft_url_unverified"].endswith("compose=message-1")
+    assert result["to"] == ["new@example.com"] and not result["cc"] and not result["bcc"]
+    assert not result["in_reply_to"] and not result["references"]
+    assert len(service.writes) == 1 and "threadId" not in service.writes[0][1]["body"]["message"]
+    assert [a["filename"] for a in result["attachments"]] == (["new.txt"] if omit else ["old.pdf", "new.txt"])
+    body = client.get_draft(result["draft_id"]).content.message.get_body(("plain",)).get_content()
+    for heading in ("---------- Forwarded message ---------", "From:", "Date:", "Subject:", "To:", "Cc:"):
+        assert heading in body
+    assert "hidden@example.com" not in body and "Original private body" in body
+    log = (tmp_path / "audit.jsonl").read_text()
+    assert "Original private body" not in output.out + output.err + log
+    assert json.loads(log.splitlines()[-1])["source_message_id"] == "src"
+
+
+def test_html_only_quote_and_forward(setup):
+    client, service = setup
+    service.source.set_content("<p>Old body</p>", subtype="html")
+    reply = client.prepare_reply("src", expected_email=service.account, body_text="New body", quote=True)
+    assert "> Old body" in reply.message.get_body(("plain",)).get_content()
+    assert "<p>Old body</p>" in reply.message.get_body(("html",)).get_content()
+    forward = client.prepare_forward("src", expected_email=service.account, to=["other@example.com"],
+                                     body_html="<p>New body</p>")
+    assert forward.message.get_body(("plain",)).get_content().startswith("New body")
+    assert "<p>New body</p>" in forward.message.get_body(("html",)).get_content()
+    assert module.signature_missing(forward.message, ["Old body"])
+    assert not module.signature_missing(forward.message, ["New body"])
+
+
+def test_signature_tail_and_quote_boundary():
+    msg = EmailMessage()
+    msg.set_content("Early\n1\n2\n3\n4\nSigned\n\n> Quoted")
+    assert not module.signature_missing(msg, ["Signed"])
+    assert module.signature_missing(msg, ["Early", "Quoted"])
+
+
+def test_failed_update_does_not_link_previous_message(cli_setup, tmp_path, capsys):
+    client, service = cli_setup
+    saved = save(client)
+    body = tmp_path / "body.txt"
+    body.write_text("New text")
+    service.fail_write = True
+    assert cli.main(["update", "--draft-id", saved["draft_id"], "--expected-fingerprint",
+                     saved["fingerprint"], "--body-file", str(body), "--apply"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["applied"] is None and result["draft_url_unverified"] is None
+
+
+@pytest.mark.parametrize("kind", ["plain", "html"])
+def test_inline_named_text_never_in_history_or_draft_body(cli_setup, tmp_path, capsys, kind):
+    client, service = cli_setup
+    source = service.source
+    source.set_content("Real body", subtype=kind)
+    source.make_mixed()
+    for subtype in ("html", "plain"):
+        source.add_attachment("Confidential file", subtype=subtype, disposition="inline",
+                              filename="file." + subtype)
+    source.add_attachment("Confidential file", subtype="plain", disposition="attachment")
+    source.set_payload(list(reversed(source.get_payload())))
+    reply = client.prepare_reply("src", expected_email=service.account, body_text="Answer", quote=True)
+    for content in [reply, *[
+            client.prepare_forward("src", expected_email=service.account, to=["reader@example.com"],
+                                   include_attachments=keep) for keep in (True, False)]]:
+        for fmt in ("plain", "html"):
+            body = content.message.get_body((fmt,)).get_content()
+            assert "Real body" in body and "Confidential file" not in body
+    assert len(client.prepare_forward("src", expected_email=service.account,
+                                      to=["reader@example.com"]).summary()["attachments"]) == 3
+    service.drafts_data["d1"] = {"id": "d1", "message": {
+        "id": "m1", "raw": raw(source), "labelIds": ["DRAFT"]}}
+    out = tmp_path / "body"
+    args = ["get", "--draft-id", "d1", "--body-output", str(out)]
+    assert cli.main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert len(result["attachments"]) == 3
+    assert out.read_text().strip() == "Real body"
+    other = tmp_path / "absent"
+    assert cli.main([*args[:-1], str(other), "--body-format", "html" if kind == "plain" else "plain"]) == 1
+    assert not other.exists()
+
+
+def test_safe_quoted_and_forwarded_html(setup):
+    client, service = setup
+    service.source.set_content(
+        '<head><meta http-equiv="refresh"><base href="https://example.com/"></head>'
+        '<style>@import "unsafe";</style><link rel="stylesheet" href="unsafe">'
+        '<p style="background:url(unsafe)" onCLICK="unsafe">Hello <b>there</b></p>'
+        '<script>unsafe</script><iframe src="unsafe">unsafe</iframe>'
+        '<object data="unsafe">unsafe</object><embed src="unsafe"><form>unsafe</form>'
+        '<a href="java&#x73;cript:unsafe">Link</a><a href="data:text/html,unsafe">Data</a>'
+        '<img src="cid:private" alt="Inline"><img src="https://example.com/image.png" '
+        'onerror="unsafe" srcset="unsafe"><a href="https://example.com/">Safe</a>', subtype="html")
+    for content in (client.prepare_reply("src", expected_email=service.account, body_text="Answer", quote=True),
+                    client.prepare_forward("src", expected_email=service.account, to=["reader@example.com"])):
+        body = content.message.get_body(("html",)).get_content()
+        assert "Hello <b>there</b>" in body and "Inline" in body
+        assert '<img src="https://example.com/image.png">' in body and 'href="https://example.com/"' in body
+        for value in ("unsafe", "cid:", "<script", "<style", "<iframe", "<object", "<embed", "<form",
+                      "<link", "<meta", "<base", "onclick", "onerror", "javascript:", "data:"):
+            assert value not in body.lower()
+
+
+@pytest.mark.parametrize("method,status", [("POST", None), ("PUT", None), ("POST", 401),
+                                            ("POST", 503), ("POST", 200)])
+def test_write_transport_never_replays(setup, monkeypatch, method, status):
+    import http.client
+    import httplib2
+    from google.auth.credentials import AnonymousCredentials
+    from google_auth_httplib2 import AuthorizedHttp
+    from googleapiclient.http import HttpRequest
+
+    client, service = setup
+    calls = []
+
+    class Response(dict):
+        def read(self):
+            return b"{}"
+
+    class Credentials(AnonymousCredentials):
+        def before_request(self, request, method, url, headers):
+            headers["x-example"] = "authenticated"
+
+        def refresh(self, request):
+            pytest.fail("Unexpected refresh after sending a write")
+
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            self.sock = None
+
+        def set_debuglevel(self, level):
+            pass
+
+        def connect(self):
+            self.sock = object()
+
+        def request(self, method, uri, body, headers):
+            assert headers["x-example"] == "authenticated"
+            calls.append(method)
+
+        def getresponse(self):
+            if status is None:
+                raise http.client.RemoteDisconnected("Private body")
+            return Response(status=str(status))
+
+        def close(self):
+            self.sock = None
+
+    monkeypatch.setitem(httplib2.SCHEME_TO_CONNECTION, "https", Connection)
+    auth = AuthorizedHttp(Credentials())
+    request = HttpRequest(auth, lambda *_: {}, "https://example.com/write", method=method, body="{}")
+    if status == 200:
+        assert module._execute_write(request) == {}
+        assert calls == ["POST"]
+        return
+    if method == "PUT":
+        previous = save(client)
+        monkeypatch.setattr(Resource, "update", lambda *a, **kw: request)
+        result = client.save_draft(new_content(), expected_email=service.account, draft_id=previous["draft_id"],
+                                   expected_fingerprint=previous["fingerprint"])
+    else:
+        monkeypatch.setattr(Resource, "create", lambda *a, **kw: request)
+        result = save(client)
+        assert "drafts" in result["next_action"]
+    assert calls == [method]
+    assert result["applied"] is None and "不明" in result["next_action"]
+    assert "Private body" not in json.dumps(result)
+    assert not auth.http.connections
+
+
+@pytest.mark.parametrize("html", [
+    '<head><title>Hidden</title><meta charset="utf-8"><body><p>Visible</p>',
+    '<head><link href="https://example.com/"><base href="/"><div>Visible</div>',
+    '<head><style>Hidden</style>Visible',
+    '<head><style>Hidden</style></head><p>Visible</p>',
+])
+def test_history_with_optional_head_and_body_tags(setup, html):
+    client, service = setup
+    service.source.set_content(html, subtype="html")
+    for draft in (client.prepare_reply("src", expected_email=service.account, body_text="Reply", quote=True),
+                  client.prepare_forward("src", expected_email=service.account, to=["reader@example.com"])):
+        for kind in ("plain", "html"):
+            body = draft.message.get_body((kind,)).get_content()
+            assert "Visible" in body and "Hidden" not in body
+
+
+def test_filtered_history_uses_escaped_plain_or_stops(cli_setup, tmp_path, capsys):
+    client, service = cli_setup
+    unsafe = "<form>Filtered text</form>"
+    service.source.set_content("Fallback <text> & more")
+    service.source.add_alternative(unsafe, subtype="html")
+    plain, html = module._source_bodies(service.source)
+    assert plain == "Fallback <text> & more"
+    assert html == "Fallback &lt;text&gt; &amp; more"
+    service.source.clear_content()
+    service.source.set_content(unsafe, subtype="html")
+    body = tmp_path / "body.txt"
+    body.write_text("Reply")
+    for args in (["reply", "--body-file", str(body), "--quote"], ["forward", "--to", "reader@example.com"]):
+        assert cli.main([*args, "--message-id", "src", "--apply"]) == 1
+        output = capsys.readouterr()
+        assert "Filtered text" not in output.out + output.err
+        assert not json.loads(output.out)["verified"]
+    assert not service.writes
+
+
+@pytest.mark.parametrize("start,nested", [(True, False), (False, False), (True, True)])
+def test_related_history_uses_only_root(setup, start, nested):
+    client, service = setup
+    message = service.source
+    message.clear_content()
+    if nested:
+        message.set_content("Plain alternative")
+        message.add_alternative("Root body", subtype="html", cid="<root@example.com>")
+        related = message.get_payload(1)
+    else:
+        message.set_content("Root body", subtype="html", cid="<root@example.com>")
+        related = message
+    related.make_related()
+    related.add_related("Resource HTML", subtype="html", cid="<file@example.com>")
+    related.add_related("Resource text", subtype="plain", cid="<text@example.com>")
+    if start:
+        related.set_param("start", "<root@example.com>")
+        root, other, text = related.get_payload()
+        related.set_payload([other, root, text])
+
+    reply = client.prepare_reply("src", expected_email=service.account, body_text="Answer", quote=True)
+    forward = client.prepare_forward("src", expected_email=service.account, to=["reader@example.com"],
+                                     include_attachments=False)
+    for content in (reply, forward):
+        assert not content.summary()["attachments"]
+        html = content.message.get_body(("html",)).get_content()
+        plain = content.message.get_body(("plain",)).get_content()
+        assert "Root body" in html
+        assert ("Plain alternative" if nested else "Root body") in plain
+        assert "Resource" not in html + plain
+    kept = client.prepare_forward("src", expected_email=service.account, to=["reader@example.com"])
+    assert len(kept.summary()["attachments"]) == 2

@@ -12,7 +12,7 @@ product boundary that new behavior must respect.
 Tier 1 connects reusable analytics capabilities into workflows that configure,
 acquire or execute, validate or audit, and deliver analytics data and
 artifacts. Tier 2 is a small set of narrow, receipt-guarded adapters (browser
-sessions, Box, Gmail drafts, Todoist handoffs, Google Docs edits) that several
+sessions, Box, Gmail, Todoist handoffs, Google Docs edits) that several
 consumer repositories share, including consumers whose own work is not
 analytics. It is not a general-purpose SaaS automation framework: each adapter
 exposes only the enumerated operations in its contract below.
@@ -147,9 +147,11 @@ editing its contract here in the same review.
 
 Playwright sessions and capture serve analytics validation and the consumers'
 login-gated workflows. Box upload delivers results or evidence. Gmail
-supports report delivery plus draft-only operations: explicit new drafts,
-replies to caller-selected messages, and retrieval, update and verification of
-caller-selected drafts. Ordinary correspondence can use this same mechanism;
+supports report delivery, explicit search and retrieval of messages, threads,
+attachments and drafts, and creating, updating and verifying drafts including
+replies and forwards. Label changes are limited to one caller-selected message
+or thread, using existing user labels, stars, read status, importance and
+explicit archive or unarchive. Ordinary correspondence can use this mechanism;
 message composition policy and recipient decisions remain in the consumer.
 Sending, automatic replies, inbox monitoring, bulk processing and general mailbox
 management are out of scope. User OAuth identity must be checked before writes;
@@ -219,7 +221,7 @@ so a new module must be placed in a tier when it is added.
 | Tier | Modules |
 | --- | --- |
 | 1 | `megaton_client`, `query_runner`, `query_normalization`, `params_validator`, `result_inspector`, `batch_runner`, `job_manager`, `site_aliases`, `credentials`, `audit/`, `validation/`, `report_run`, `report_run_summary`, `report_validation`, `report_work_log`, `run_journal`, `page_ledger`, `sheets`, `gspread_lowlevel`, `ga4_helpers`, `gsc_utils`, `bigquery_utils`, `traffic`, `table_utils`, `dates` and its shims (`date_utils`, `date_template`, `periods`), `csv_validation`, `notebook`, `analysis`, `gtm_client`, `gtm_review`, `target_audience`, `cli_help`, `params_diff`, `docs_sites` |
-| 2 | `playwright_browser`, `browser_workflow`, `box_api`, `box_ui`, `gmail_client`, `gmail_draft`, `report_gmail_draft`, `todoist_client`, `todoist_tasks`, `todoist_completion`, `docs_client`, `docs_edit`, `docs_mutate`, `docs_mutations`, `docs_mutation_io`, `docs_assets`, `google_workspace` |
+| 2 | `playwright_browser`, `browser_workflow`, `box_api`, `box_ui`, `gmail_client`, `gmail_audit`, `gmail_draft`, `report_gmail_draft`, `todoist_client`, `todoist_tasks`, `todoist_completion`, `docs_client`, `docs_edit`, `docs_mutate`, `docs_mutations`, `docs_mutation_io`, `docs_assets`, `google_workspace` |
 | Existing utilities | the modules listed above |
 
 ### Out of Scope
