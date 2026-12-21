@@ -355,3 +355,23 @@ def test_unrequested_label_changes_fail_readback(run, label_users, thread):
     assert result["label_differences"] == {"m1": {"added": ["UNREAD"], "removed": ["Review"]}}
     resource.modify.assert_called_once()
     resource.modify.return_value.execute.assert_called_once_with(num_retries=0)
+
+
+@pytest.mark.parametrize("start", [True, False])
+def test_related_exports_only_root(run, mailbox, tmp_path, start):
+    _, msg = mailbox
+    root = part("text/html", b"private-body")
+    root["headers"] = [{"name": "Content-ID", "value": "<root@example.com>"}]
+    resource = part("text/plain", b"private-file")
+    content_type = "multipart/related"
+    if start:
+        content_type += '; start="<root@example.com>"'
+    msg["payload"] = {
+        "mimeType": "multipart/related",
+        "headers": [{"name": "Content-Type", "value": content_type}],
+        "parts": [resource, root] if start else [root, resource],
+    }
+    output = tmp_path / "body"
+    result, _ = run("message", "--message-id", "m1", "--body-output", output)
+    assert output.read_bytes() == b"private-body"
+    assert result["body_format"] == "html" and len(result["attachments"]) == 1

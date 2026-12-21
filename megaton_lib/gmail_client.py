@@ -362,11 +362,35 @@ def _part_kind(mime, filename, disposition):
     return "attachment"
 
 
+def _related_root(mime, start, children, content_id):
+    """Only the selected direct child of multipart/related can supply a body."""
+    if mime != "multipart/related" or not children:
+        return None
+    if start:
+        wanted = start.strip().strip("<>")
+        for child in children:
+            cid = content_id(child)
+            if cid and cid.strip().strip("<>") == wanted:
+                return child
+    return children[0]
+
+
+def _mime_children(message):
+    children = list(message.iter_parts())
+    root = _related_root(message.get_content_type(), message.get_param("start"), children,
+                         lambda child: child.get("Content-ID"))
+    for child in children:
+        yield child, root is not None and child is not root
+
+
 def _mime_parts(message):
     kind = _part_kind(message.get_content_type(), message.get_filename(), message.get_content_disposition())
     if kind == "multipart":
-        for child in message.iter_parts():
-            yield from _mime_parts(child)
+        for child, related_file in _mime_children(message):
+            if related_file:
+                yield "attachment", child
+            else:
+                yield from _mime_parts(child)
     else:
         yield kind, message
 
@@ -378,8 +402,11 @@ def mime_body(message, preference):
 
 class _QuotedHTML(HTMLParser):
     """Rebuild quoted fragments using a small set of inert HTML elements."""
-    blocked = {"head", "script", "style", "iframe", "object", "form", "svg", "math", "template"}
-    ignored = {"embed", "link", "meta", "base", "input"}
+    # The head end tag is optional. Ignore the wrapper and suppress only
+    # individual metadata elements, so the first body text is never swallowed.
+    metadata = {"title", "script", "style", "template"}
+    blocked = metadata | {"iframe", "object", "form", "svg", "math"}
+    ignored = {"head", "embed", "link", "meta", "base", "input"}
     allowed = {
         "a", "b", "blockquote", "br", "code", "del", "div", "em", "h1", "h2", "h3", "h4",
         "h5", "h6", "hr", "i", "img", "li", "ol", "p", "pre", "s", "span", "strong",
@@ -392,6 +419,8 @@ class _QuotedHTML(HTMLParser):
         self.output = []
         self.skip = []
         self.open_tags = []
+        self.has_source_text = False
+        self.has_quoted_text = False
 
     def handle_starttag(self, tag, attrs):
         if tag in self.blocked:
@@ -428,6 +457,10 @@ class _QuotedHTML(HTMLParser):
                     break
 
     def handle_data(self, data):
+        if data.strip() and not self.metadata.intersection(self.skip):
+            self.has_source_text = True
+            if not self.skip:
+                self.has_quoted_text = True
         if not self.skip:
             self.output.append(escape(data, quote=False))
 
@@ -445,6 +478,10 @@ def _source_bodies(message):
     parser = _QuotedHTML()
     parser.feed(html.get_content())
     fragment = parser.fragment()
+    if parser.has_source_text and not parser.has_quoted_text:
+        if not plain.strip():
+            raise GmailValidationError("No visible text survived HTML filtering and no plain body is available")
+        return plain, _plain_html(plain)
     return plain or _html_plain_text(fragment), fragment
 
 
@@ -527,8 +564,9 @@ def _update_html_body(message: EmailMessage, body_html: str) -> None:
         if part.get_filename() or part.get_content_disposition() == "attachment":
             return
         if part.is_multipart():
-            for child in part.iter_parts():
-                visit(child, (*ancestors, part))
+            for child, related_file in _mime_children(part):
+                if not related_file:
+                    visit(child, (*ancestors, part))
         elif part.get_content_type() in bodies:
             bodies[part.get_content_type()].append((part, ancestors))
 
@@ -722,7 +760,7 @@ def _headers(part):
     return {h["name"].lower(): h["value"] for h in part.get("headers", [])}
 
 
-def _parts(part):
+def _parts(part, *, related_file=False):
     """Keep attached messages intact and out of the parent body."""
     headers = _headers(part)
     meta = EmailMessage(policy=policy.default)
@@ -734,10 +772,13 @@ def _parts(part):
         mime = "multipart/mixed"
     if not part.get("filename") and meta.get_filename():
         part = {**part, "filename": meta.get_filename()}
-    kind = _part_kind(mime, part.get("filename"), meta.get_content_disposition())
+    kind = "attachment" if related_file else _part_kind(mime, part.get("filename"), meta.get_content_disposition())
     if kind == "multipart":
-        for child in part.get("parts", []):
-            yield from _parts(child)
+        children = part.get("parts", [])
+        root = _related_root(mime, meta.get_param("start"), children,
+                             lambda child: _headers(child).get("content-id"))
+        for child in children:
+            yield from _parts(child, related_file=root is not None and child is not root)
     elif mime or part.get("body", {}).get("attachmentId"):
         yield kind, part
 

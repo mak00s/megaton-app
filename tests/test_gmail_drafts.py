@@ -1287,3 +1287,73 @@ def test_write_transport_never_replays(setup, monkeypatch, method, status):
     assert result["applied"] is None and "不明" in result["next_action"]
     assert "Private body" not in json.dumps(result)
     assert not auth.http.connections
+
+
+@pytest.mark.parametrize("html", [
+    '<head><title>Hidden</title><meta charset="utf-8"><body><p>Visible</p>',
+    '<head><link href="https://example.com/"><base href="/"><div>Visible</div>',
+    '<head><style>Hidden</style>Visible',
+    '<head><style>Hidden</style></head><p>Visible</p>',
+])
+def test_history_with_optional_head_and_body_tags(setup, html):
+    client, service = setup
+    service.source.set_content(html, subtype="html")
+    for draft in (client.prepare_reply("src", expected_email=service.account, body_text="Reply", quote=True),
+                  client.prepare_forward("src", expected_email=service.account, to=["reader@example.com"])):
+        for kind in ("plain", "html"):
+            body = draft.message.get_body((kind,)).get_content()
+            assert "Visible" in body and "Hidden" not in body
+
+
+def test_filtered_history_uses_escaped_plain_or_stops(cli_setup, tmp_path, capsys):
+    client, service = cli_setup
+    unsafe = "<form>Filtered text</form>"
+    service.source.set_content("Fallback <text> & more")
+    service.source.add_alternative(unsafe, subtype="html")
+    plain, html = module._source_bodies(service.source)
+    assert plain == "Fallback <text> & more"
+    assert html == "Fallback &lt;text&gt; &amp; more"
+    service.source.clear_content()
+    service.source.set_content(unsafe, subtype="html")
+    body = tmp_path / "body.txt"
+    body.write_text("Reply")
+    for args in (["reply", "--body-file", str(body), "--quote"], ["forward", "--to", "reader@example.com"]):
+        assert cli.main([*args, "--message-id", "src", "--apply"]) == 1
+        output = capsys.readouterr()
+        assert "Filtered text" not in output.out + output.err
+        assert not json.loads(output.out)["verified"]
+    assert not service.writes
+
+
+@pytest.mark.parametrize("start,nested", [(True, False), (False, False), (True, True)])
+def test_related_history_uses_only_root(setup, start, nested):
+    client, service = setup
+    message = service.source
+    message.clear_content()
+    if nested:
+        message.set_content("Plain alternative")
+        message.add_alternative("Root body", subtype="html", cid="<root@example.com>")
+        related = message.get_payload(1)
+    else:
+        message.set_content("Root body", subtype="html", cid="<root@example.com>")
+        related = message
+    related.make_related()
+    related.add_related("Resource HTML", subtype="html", cid="<file@example.com>")
+    related.add_related("Resource text", subtype="plain", cid="<text@example.com>")
+    if start:
+        related.set_param("start", "<root@example.com>")
+        root, other, text = related.get_payload()
+        related.set_payload([other, root, text])
+
+    reply = client.prepare_reply("src", expected_email=service.account, body_text="Answer", quote=True)
+    forward = client.prepare_forward("src", expected_email=service.account, to=["reader@example.com"],
+                                     include_attachments=False)
+    for content in (reply, forward):
+        assert not content.summary()["attachments"]
+        html = content.message.get_body(("html",)).get_content()
+        plain = content.message.get_body(("plain",)).get_content()
+        assert "Root body" in html
+        assert ("Plain alternative" if nested else "Root body") in plain
+        assert "Resource" not in html + plain
+    kept = client.prepare_forward("src", expected_email=service.account, to=["reader@example.com"])
+    assert len(kept.summary()["attachments"]) == 2
