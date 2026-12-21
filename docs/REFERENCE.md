@@ -619,7 +619,9 @@ OAuth scope であり、「下書き専用」は実装の制限であってト�
 | `client.verify_draft_summary(draft, expected=json_result)` | 保存したCLI結果の完全なcontent summaryと比較 |
 
 `message_id` は Gmail内部ID。`In-Reply-To` は元メールのRFC `Message-ID`。
-`threadId`、件名を維持し、Referencesに元の祖先と親を設定する。不正/曖昧な返信
+`threadId` を維持し、Referencesに元の祖先と親を設定する。reply は元の件名の先頭に
+`Re: ` を付ける。`Re:` で始まる場合は大文字・小文字や半角・全角のコロンを問わずそのまま使う。
+`Fwd:` や `Fw:` には `Re: ` を付ける。reply に `--subject` はなく、update で接頭辞を追加することもない。不正/曖昧な返信
 ヘッダーは拒否。返信先はReply-To優先。全員返信は元To/CCを加え、自分・明示した
 自己エイリアスを除外、To→CC→BCCの順で重複除外する。Bcc、元添付、本文引用は
 自動継承しない。自分が送ったメールへの返信は拒否し、受信メールの選択を求める。
@@ -699,7 +701,7 @@ label --thread-id t1 --remove Label_1 --archive
 | `search --query "from:author@example.com" --by message --max 20` | `items` に id、message_id、thread_id、date、from、to、subject、labels、has_attachments。本文の抜粋は `--snippet` 指定時だけ。悪意のある内容も含み得るため取り扱いに注意する |
 | `message --message-id m1 --body-output body.txt --body-format plain` | From、To、Cc、Date、Subject、RFC Message-ID（`rfc_message_id`）、ラベル、添付一覧、本文の有無と長さ |
 | `thread --thread-id t1 --body-output-dir bodies` | `items` に message と同じ要約。指定時だけ新規ディレクトリ（0700）内に連番で本文を保存。本文のない行は保存を省略 |
-| `attachment --message-id m1 --attachment-id a1 --output report.pdf` | 保存したバイト数 `size` と `sha256`。`--attachment-id` の代わりに `--filename report.pdf` でも選べる。同名など一意に選べない場合は添付一覧を返して停止 |
+| `attachment --message-id m1 --part-id 0.1 --output report.pdf` | 保存したバイト数 `size` と `sha256`。同名など一意に選べない場合は添付一覧を返して停止 |
 | `drafts --query "subject:report" --max 10` | `items` に draft_id、message_id、thread_id、subject、to、cc、updated_at。検索式は省略可。更新時刻には Gmail が返す `internalDate`（ミリ秒）を使用し、編集時刻との一致は保証しない。draft_id で get した最新の fingerprint を update に渡す |
 
 search と drafts は 1 ページずつ取得する。`--max` は 1〜100（既定 20）。
@@ -707,8 +709,17 @@ search と drafts は 1 ページずつ取得する。`--max` は 1〜100（既�
 スレッド ID を id に使い、末尾のメッセージから日時・ヘッダー・抜粋を、全メッセージからラベルと添付有無を取得する。
 一覧の各結果について詳細取得の API 呼び出しが発生する。
 
-新しい取得コマンドのヘッダーは Gmail が返した文字列。添付は filename、mime_type、size、attachment_id
-（埋め込みデータなら null）。保存先に添付名を使わない。`has_body` と `body_length` は添付を除いた
+新しい取得コマンドのヘッダーは Gmail が返した文字列。message と thread の添付一覧には
+`filename`、`mime_type`、`size`、`part_id`、`index`、`attachment_id` を返す。
+attachment の選択方法は次のうち 1 つだけ指定する。
+
+- `--part-id 0.1`（推奨）は同じメッセージ内で呼び出しをまたいで使える Gmail の `partId`。
+- `--index 0` は各メッセージの添付一覧の先頭を 0 とした順番。`--filename report.pdf` はファイル名の完全一致で選ぶ。
+- `--attachment-id` は互換用。`attachment_id` は取得ごとに変わることがあるため、同じ呼び出しの中でしか使えない。
+
+選択したパートの取得には今回の `attachmentId` を使う。データが直接入っている添付は
+`attachment_id` が null でも、ほかの 3 通りで保存できる。保存先に添付名を使わない。
+`has_body` と `body_length` は添付を除いた
 plain/html パートの有無と合計バイト数。`body_parts` に形式別のサイズを返す。
 引用・転送と message、thread、get の本文保存には、ファイル名がなく Content-Disposition が未指定または inline の text/plain・text/html だけを使う。ファイル名付きの inline テキストは添付として扱う。
 本文は既定では保存せず、端末にも出さない。message は `--body-output`、thread は
@@ -728,6 +739,9 @@ Gmail の `#all/<ID>` を使用し、下書き編集画面を直接開く保証�
 既存の公開範囲が広い場合は拒否する。追記は O_APPEND と排他ロックを使用する。
 日時、ホスト、呼び出し元（`MEGATON_CALLER` または cwd）、操作、アカウント、apply、
 各 ID、件名、宛先、検索式、結果、例外型、件数を記録する。一覧は行ごとのメタデータも含む。
+`hostname` は `MEGATON_MACHINE` を優先する。未設定の macOS では `/usr/sbin/scutil --get` で
+`LocalHostName`、`ComputerName` の順に確認する（各 1 秒まで、結果はプロセス内でキャッシュ）。
+どちらも取得できない場合と macOS 以外では `socket.gethostname()` を使う。
 返信・転送は元メッセージ ID、label は追加・解除する ID とメッセージ別の差分、適用・検証状態も記録する。本文・引用・抜粋・添付データ・トークンは記録しない。ログ自体は機密として保管する。
 
 `--apply` は書き込み前に `phase=before_write` を同期保存できなければ停止する。

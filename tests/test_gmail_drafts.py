@@ -105,6 +105,7 @@ class Service:
 
 @pytest.fixture(autouse=True)
 def isolate_audit(monkeypatch, tmp_path):
+    monkeypatch.setenv("MEGATON_MACHINE", "example")
     monkeypatch.setenv("MEGATON_GMAIL_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
 
 
@@ -139,11 +140,29 @@ def test_reply_all_threads_and_deduplicates(setup):
     assert summary["attachments"] == []
     assert summary["in_reply_to"] == "<parent@example.com>"
     assert summary["references"] == "<ancestor@example.com> <parent@example.com>"
-    assert summary["subject"] == "日本語の報告"
+    assert summary["subject"] == "Re: 日本語の報告"
     assert not service.writes
     result = save(client, content)
     assert result["verified"] and result["applied"]
     assert service.writes[0][1]["body"]["message"]["threadId"] == "thread-1"
+
+
+@pytest.mark.parametrize("subject,expected", [
+    ("Report", "Re: Report"), ("Re: Report", "Re: Report"), ("RE: Report", "RE: Report"),
+    ("rE：報告", "rE：報告"), ("Fwd: Report", "Re: Fwd: Report"), ("Fw: Report", "Re: Fw: Report"),
+])
+def test_reply_subject_only_changes_on_creation(setup, subject, expected):
+    client, service = setup
+    service.source.replace_header("Subject", subject)
+    reply = client.prepare_reply("source-1", expected_email=service.account, body_text="Reply")
+    saved = save(client, reply)
+    assert saved["verified"] and saved["subject"] == expected
+    updated = client.update_draft(saved["draft_id"], expected_email=service.account,
+                                  expected_fingerprint=saved["fingerprint"], body_text="Revised")
+    assert updated["verified"] and updated["subject"] == expected
+    assert updated["thread_id"] == "thread-1"
+    assert updated["in_reply_to"] == "<parent@example.com>"
+    assert updated["references"] == "<ancestor@example.com> <parent@example.com>"
 
 
 def test_single_reply_does_not_copy_cc(setup):

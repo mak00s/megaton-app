@@ -4,6 +4,10 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Select Gmail attachments by stable MIME part ID or zero-based index.
+  Add `Re: ` to new replies unless already present, and prefer `MEGATON_MACHINE`
+  or the local macOS name for the audit log hostname.
+
 - Preserve Gmail reply and forward text when HTML omits the head end tag.
   Fall back to plain text or stop if filtering removes all visible text.
   Use the selected multipart/related root so related files stay out of the body.

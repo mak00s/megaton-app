@@ -785,7 +785,8 @@ def _parts(part, *, related_file=False):
 
 def _part_info(part):
     body = part.get("body", {})
-    return {"filename": part.get("filename", ""), "mime_type": part.get("mimeType", ""),
+    return {"part_id": part.get("partId"), "filename": part.get("filename", ""),
+            "mime_type": part.get("mimeType", ""),
             "size": body.get("size", 0), "attachment_id": body.get("attachmentId")}
 
 
@@ -797,6 +798,10 @@ class MailView:
     def parts(self, kind):
         return [p for k, p in _parts(self.message.get("payload", {})) if k == kind]
 
+    def _attachment_entries(self):
+        for index, part in enumerate(self.parts("attachment")):
+            yield part, {**_part_info(part), "index": index}
+
     def summary(self):
         msg = self.message
         headers = _headers(msg.get("payload", {}))
@@ -805,23 +810,26 @@ class MailView:
         return {"message_id": msg["id"], "thread_id": msg["threadId"],
                 **{key: headers.get(key, "") for key in ("from", "to", "cc", "date", "subject")},
                 "rfc_message_id": headers.get("message-id", ""), "labels": msg.get("labelIds", []),
-                "attachments": [_part_info(p) for p in self.parts("attachment")],
+                "attachments": [info for _, info in self._attachment_entries()],
                 "has_body": bool(bodies), "body_length": sum(p["size"] for p in bodies),
                 "body_parts": bodies}
 
-    def select_attachment(self, *, attachment_id=None, filename=None):
-        if (attachment_id is None) == (filename is None):
-            raise GmailValidationError("Specify exactly one attachment ID or filename")
-        key, value = ("filename", filename) if filename is not None else ("attachment_id", attachment_id)
-        matches = [p for p in self.parts("attachment") if _part_info(p)[key] == value]
+    def select_attachment(self, *, part_id=None, index=None, attachment_id=None, filename=None):
+        selectors = {"part_id": part_id, "index": index, "attachment_id": attachment_id, "filename": filename}
+        selected = [(key, value) for key, value in selectors.items() if value is not None]
+        if len(selected) != 1:
+            raise GmailValidationError("Specify exactly one of --part-id, --index, --attachment-id or --filename")
+        key, value = selected[0]
+        matches = [part for part, info in self._attachment_entries() if info[key] == value]
         if len(matches) != 1:
-            raise AttachmentSelectionError(self.summary())
+            raise AttachmentSelectionError(self.summary(), stale_id=attachment_id is not None and not matches)
         return matches[0]
 
 
 class AttachmentSelectionError(GmailValidationError):
-    def __init__(self, summary):
-        super().__init__("Expected one matching attachment; check the attachment list")
+    def __init__(self, summary, *, stale_id=False):
+        super().__init__("attachment_id は呼び出しごとに変わることがあります。--part-id か --filename を使ってください。"
+                         if stale_id else "Expected one matching attachment; check the attachment list")
         self.summary = summary
 
 
@@ -1186,7 +1194,10 @@ class GmailClient:
         to, cc, _ = _recipients(to, cc, [], exclude=own)
         if not to:
             raise GmailValidationError("Reply has no external To recipient")
-        reply = _new_message(account, to, str(msg.get("Subject", "")), body_text, cc, [], attachments,
+        subject = str(msg.get("Subject", ""))
+        if not re.match(r"^re[:：]", subject, re.I):
+            subject = "Re: " + subject
+        reply = _new_message(account, to, subject, body_text, cc, [], attachments,
                              body_html=body_html, history=_history(msg, locale=quote_locale) if quote else None)
         refs = str(msg.get("References", "")).split()
         if any(not re.fullmatch(r"<[^<>\s]+@[^<>\s]+>", ref) for ref in refs):

@@ -5,13 +5,31 @@ import json
 import os
 import socket
 import stat
+import subprocess
 import sys
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 
 class AuditError(RuntimeError):
     """The operation could not be recorded before writing."""
+
+
+@lru_cache(maxsize=1)
+def _system_hostname():
+    if sys.platform == "darwin":
+        for key in ("LocalHostName", "ComputerName"):
+            try:
+                name = subprocess.run(
+                    ["/usr/sbin/scutil", "--get", key], capture_output=True, text=True,
+                    check=True, timeout=1,
+                ).stdout.strip()
+            except (OSError, subprocess.SubprocessError, UnicodeError):
+                continue
+            if name:
+                return name
+    return socket.gethostname()
 
 
 def _append(path, record):
@@ -58,7 +76,8 @@ def audit(args, result, *, before_write=False, exception=None):
         if errors and errors[0].startswith(("write_outcome_unknown:", "readback_failed:")):
             exception = errors[0].split(":", 1)[1]
         record = dict(metadata, timestamp=datetime.now().astimezone().isoformat(),
-                      hostname=socket.gethostname(), caller=os.getenv("MEGATON_CALLER") or os.getcwd(),
+                      hostname=os.getenv("MEGATON_MACHINE") or _system_hostname(),
+                      caller=os.getenv("MEGATON_CALLER") or os.getcwd(),
                       operation=args.command, account=result.get("account") or args.expected_email or args.account,
                       apply=getattr(args, "apply", False), phase="before_write" if before_write else "result",
                       result="ok" if result["ok"] else "error", exception=exception,
