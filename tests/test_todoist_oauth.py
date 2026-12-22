@@ -291,6 +291,23 @@ def test_refresh_not_sent_preserves_grant_for_next_run(path, http, failure):
     assert read(path)["refresh_token"] == "new-refresh"
 
 
+def test_unrelated_connection_error_context_keeps_marker(path, http):
+    store(path, seconds=-1)
+
+    def unrelated_failure():
+        try:
+            raise transport.NewConnectionError(None, "old-refresh")
+        except transport.NewConnectionError:
+            raise requests.ConnectionError("sample-secret")
+
+    http.before_exchange = unrelated_failure
+    with pytest.raises(TodoistAuthError, match="Reauthorization may be required") as exc:
+        TodoistClient.from_token_file(path).account()
+    assert not isinstance(exc.value, TodoistRefreshNotSent)
+    assert "refresh_started_at" in read(path) and http.methods == ["POST"]
+    clean("".join(traceback.format_exception(exc.value)))
+
+
 def test_unavailable_transport_type_keeps_marker(path, http, monkeypatch):
     store(path, seconds=-1)
     http.exchange = requests.ConnectionError(transport.NewConnectionError(None, "sample-secret"))
@@ -376,6 +393,27 @@ def test_failed_pre_write_refresh_leaves_attempt_available(operation, path, http
     assert len(api.posts) == 1 and http.methods == ["POST"]
     assert api.posts[0][2]["headers"]["Authorization"] == "Bearer new-access"
     clean(receipt.read_text() + audit.read_text())
+
+
+def test_refresh_not_sent_after_write_directs_to_verify(path, http, tmp_path):
+    api = FakeAPI()
+    receipt = tmp_path / "attempt.json"
+    http.exchange = requests.exceptions.ConnectTimeout("sample-secret")
+    client = TodoistClient.from_token_file(
+        path, session=api, clock=lambda: NOW + timedelta(minutes=59) if api.posts else NOW)
+    with pytest.raises(TodoistRefreshNotSent) as exc:
+        client.create_task(content="Example", apply=True, receipt_path=receipt)
+    message = str(exc.value)
+    assert "acknowledged the task write" in message and "Do not repeat the write" in message
+    assert "verify later with the existing Receipt" in message and "No task POST" not in message
+    clean(message)
+    assert read(receipt)["write_status"] == "acknowledged"
+    result = json.loads(audit_path("todoist").read_text().splitlines()[-1])
+    assert result["write_status"] == "acknowledged" and not result["verified"]
+    assert len(api.posts) == 1 and http.methods == ["POST"]
+    http.exchange = response(REPLY)
+    assert client.verify_receipt(receipt)["verified"]
+    assert len(api.posts) == 1
 
 
 def test_task_timeout_after_refresh_preserves_unknown_receipt(path, http, tmp_path):

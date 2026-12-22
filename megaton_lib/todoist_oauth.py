@@ -56,10 +56,8 @@ def _connection_not_established(exc):
     except ImportError:
         return False
     reason = exc.__cause__
-    if reason is None and exc.args and isinstance(exc.args[0], BaseException):
+    if reason is None and exc.args and isinstance(exc.args[0], MaxRetryError):
         reason = exc.args[0]
-    if reason is None and not exc.__suppress_context__:
-        reason = exc.__context__
     if isinstance(reason, MaxRetryError):
         reason = getattr(reason, "reason", None)
     return isinstance(reason, NewConnectionError)

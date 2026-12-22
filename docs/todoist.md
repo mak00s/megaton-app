@@ -81,8 +81,11 @@ task write before recording the attempt or claiming the Receipt. A failed
 refresh at this stage sends no task POST and leaves the Receipt path available.
 After the claim the client uses the prepared token once without another refresh.
 Code exchanges and refreshes use dedicated HTTP sessions with no retries.
-The default refresh window is five minutes. Only a GET returning HTTP 401 with `error_code=477` can
-trigger one refresh and one replay. A task POST is never replayed, even on
+Each refresh token is sent at most once. One command can perform two
+refreshes with different tokens. After an expiry-based refresh (default
+window of five minutes), a GET returning HTTP 401 with `error_code=477`
+can trigger one more refresh using the newly issued refresh token and
+one replay of that GET. A task POST is never replayed, even on
 401. Legacy files without a refresh token use the saved access token directly.
 
 ### Refresh recovery
@@ -94,9 +97,10 @@ response, malformed success or failed rotation save, inspect `status` offline.
 
 If the client reports **No refresh request was sent**, the connection failed
 before the request could reach Todoist. The client cleared the marker and
-kept the original refresh token. Run the command again later without
-reauthorizing. There is no automatic retry. If a task was already posted
-and only its readback failed, use `verify` with the existing Receipt.
+kept the original refresh token. No reauthorization or automatic retry
+is needed. If Todoist acknowledged the task write, do not repeat it.
+Run `verify` later with the existing Receipt. For a read or a failure
+before the task POST, run the original command again later.
 
 This recovery applies only to a connection timeout or a confirmed failure
 to establish a new connection, including DNS resolution failure and

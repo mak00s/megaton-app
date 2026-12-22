@@ -628,6 +628,12 @@ class TodoistClient:
         _save(path, receipt)
         try:
             return self.verify_receipt(path)
+        except TodoistRefreshNotSent:
+            raise TodoistRefreshNotSent(
+                "Todoist acknowledged the task write. No refresh request was sent during readback. "
+                "Do not repeat the write. Run verify later with the existing Receipt. "
+                "No reauthorization required."
+            ) from None
         except TodoistAuthError:
             raise
         except TodoistError:
