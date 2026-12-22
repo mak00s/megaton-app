@@ -751,12 +751,27 @@ attachment の選択方法は次のうち 1 つだけ指定する。
 選択したパートの取得には今回の `attachmentId` を使う。データが直接入っている添付は
 `attachment_id` が null でも、ほかの 3 通りで保存できる。保存先に添付名を使わない。
 `has_body` と `body_length` は添付を除いた
-plain/html パートの有無と合計バイト数。`body_parts` に形式別のサイズを返す。
+plain/html パートの有無と Gmail が報告した合計バイト数。`body_parts` に形式別のサイズを返す。
 引用・転送と message、thread、get の本文保存には、ファイル名がなく Content-Disposition が未指定または inline の text/plain・text/html だけを使う。ファイル名付きの inline テキストは添付として扱う。
 本文は既定では保存せず、端末にも出さない。message は `--body-output`、thread は
 `--body-output-dir` 指定時に plain 優先で HTML にフォールバックする。message は
 `--body-format plain|html` で形式を限定できる。本文・添付の保存はすべて新規ファイル（0600）限定。
+message と thread は Gmail が返した本文のバイト列をそのまま保存する。HTML 内の charset 宣言は書き換えない。
 HTML は未加工のため、信頼できない内容として扱う。
+
+パートのバイト数が Gmail の `body.size` と一致すれば、文字コードを検査せずに保存する。
+サイズが異なる場合に保存できるのは、本文として選んだ `attachmentId` のないパートが
+UTF-8 として読める場合だけ。宣言された文字コードに戻したバイト数で照合し、
+一致しない場合や文字コードが不明・変換不能な場合は、元のバイト列を保存して
+そのメールの `warnings` に `body_size_unverified` を追加する。
+UTF-8 として読めなければ保存に失敗する。`attachment` ではテキストを含むすべての添付でサイズの一致が必要。
+
+`thread --body-output-dir` は途中で保存に失敗しても後続の本文を保存し、元の連番を維持する。
+失敗した行は `body_output: null` と `errors` にエラーの種類だけを返す。
+全体の結果は `ok: false`、`exit_code: 1` となり、`failed_message_ids` に失敗したメールの ID を列挙する。
+本文がないメールは失敗に数えない。
+認証の更新に失敗した後は、追加取得が必要な本文を `RefreshError` として記録し、
+取得済みのインライン本文は引き続き保存する。
 
 全コマンドの結果と一覧の各行に `thread_url`、`message_url` と `url`（スレッド優先）を追加。
 Gmail の `#all/<ID>` を使用し、下書き編集画面を直接開く保証はない。
