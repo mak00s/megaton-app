@@ -175,16 +175,23 @@ def _read(client, args):
         result = {"thread_id": args.thread_id, "items": rows}
         directory = args.body_output_dir
         if directory:
-            from .gmail_client import GmailValidationError
+            from .gmail_client import GmailValidationError, RefreshError
 
             directory.mkdir(mode=0o700)
             failures = []
+            refresh_failed = False
             for index, (view, row) in enumerate(zip(views, rows), 1):
                 if not row["has_body"]:
                     continue
                 try:
+                    if refresh_failed:
+                        _, parts = view.body_parts()
+                        if any(part["body"].get("attachmentId") for part in parts):
+                            raise RefreshError("Skipping fetch after authentication failure")
                     _save_body(client, view, row, directory, index=index)
                 except Exception as exc:
+                    if isinstance(exc, RefreshError):
+                        refresh_failed = True
                     # Match the CLI error contract without exposing exception text.
                     error = "ValueError" if type(exc) is GmailValidationError else type(exc).__name__
                     row.update(body_output=None, errors=[error])

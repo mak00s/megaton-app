@@ -771,21 +771,22 @@ def _part_metadata(part):
     return meta
 
 
-def _part_size_check(part, data: bytes) -> str:
+def _part_size_check(part, data: bytes, *, inline_body=False) -> str:
     """Gmail can return inline UTF-8 text with its original encoded size."""
     body = part["body"]
     size = body.get("size", len(data))
     if len(data) == size:
         return "exact"
-    if body.get("attachmentId") or not (part.get("mimeType") or "").lower().startswith("text/"):
+    if not inline_body or body.get("attachmentId"):
         raise GmailValidationError("Gmail part size mismatch")
-    meta = _part_metadata(part)
-    if part.get("filename") or meta.get_filename() or meta.get_content_disposition() == "attachment":
-        raise GmailValidationError("Gmail part size mismatch")
-    charset = meta.get_content_charset()
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise GmailValidationError("Gmail part size mismatch") from None
+    charset = _part_metadata(part).get_content_charset()
     if charset:
         try:
-            if len(data.decode("utf-8").encode(charset)) == size:
+            if len(text.encode(charset)) == size:
                 return "declared_charset"
         except (LookupError, ValueError):
             pass
@@ -825,6 +826,14 @@ class MailView:
 
     def parts(self, kind):
         return [p for k, p in _parts(self.message.get("payload", {})) if k == kind]
+
+    def body_parts(self, body_format=None):
+        for kind in ((body_format,) if body_format else ("plain", "html")):
+            if kind in ("plain", "html"):
+                parts = self.parts(kind)
+                if parts:
+                    return kind, parts
+        raise GmailValidationError("No exportable text body")
 
     def _attachment_entries(self):
         for index, part in enumerate(self.parts("attachment")):
@@ -1065,7 +1074,7 @@ class GmailClient:
                          **{key: headers.get(key, "") for key in ("subject", "to", "cc")}})
         return {"items": rows, "next_page_token": page.get("nextPageToken")}
 
-    def part_bytes(self, view: MailView, part, *, body_warnings=None) -> bytes:
+    def part_bytes(self, view: MailView, part, *, inline_body=False, body_warnings=None) -> bytes:
         body = part["body"]
         if body.get("attachmentId"):
             resource = self._service.users().messages().attachments()
@@ -1073,18 +1082,15 @@ class GmailClient:
                                 id=body["attachmentId"]).execute()
         data = body["data"]
         decoded = base64.b64decode(data + "=" * (-len(data) % 4), altchars=b"-_", validate=True)
-        check = _part_size_check(part, decoded)
+        check = _part_size_check(part, decoded, inline_body=inline_body)
         if check == "unverified" and body_warnings is not None and "body_size_unverified" not in body_warnings:
             body_warnings.append("body_size_unverified")
         return decoded
 
     def export_body(self, view: MailView, body_format=None, *, body_warnings=None):
-        for kind in ((body_format,) if body_format else ("plain", "html")):
-            parts = view.parts(kind)
-            if parts:
-                return kind, b"\n".join(self.part_bytes(view, part, body_warnings=body_warnings)
-                                       for part in parts)
-        raise GmailValidationError("No exportable text body")
+        kind, parts = view.body_parts(body_format)
+        return kind, b"\n".join(self.part_bytes(view, part, inline_body=True, body_warnings=body_warnings)
+                               for part in parts)
 
     def get_message(self, message_id: str, *, with_attachments: bool = False) -> GmailMessage:
         full = (

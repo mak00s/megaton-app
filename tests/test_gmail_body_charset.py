@@ -1,3 +1,4 @@
+import io
 import json
 from pathlib import Path
 
@@ -30,7 +31,7 @@ def test_utf8_export_preserves_bytes(mailbox, run, tmp_path, charset, kind):
     data = text.encode("utf-8")
     exact = charset == "utf-8"
     assert (payload["body"]["size"] == len(data)) == exact
-    assert api._part_size_check(payload, data) == ("exact" if exact else "declared_charset")
+    assert api._part_size_check(payload, data, inline_body=True) == ("exact" if exact else "declared_charset")
     path = tmp_path / "body"
     row, stderr = run("message", "--message-id", "m1", "--body-output", path, "--body-format", kind)
     assert row["ok"] and "warnings" not in row and path.read_bytes() == data
@@ -68,6 +69,35 @@ def test_attachment_and_inline_image_size_remain_strict(mailbox, run, tmp_path, 
     assert not path.exists()
 
 
+@pytest.mark.parametrize("related", [False, True])
+def test_nameless_text_attachments_are_strict(mailbox, run, tmp_path, related):
+    payload = inline(mime="text/calendar")
+    if related:
+        payload = {"mimeType": "multipart/related", "parts": [inline(mime="text/html"), inline()]}
+    mailbox[1]["payload"] = payload
+    path = tmp_path / "attachment"
+    result, _ = run("attachment", "--message-id", "m1", "--index", "0", "--output", path, code=1)
+    assert result["next_action"] == "Gmail part size mismatch"
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("exact", [False, True])
+def test_truncated_utf8_only_rejected_on_size_mismatch(mailbox, run, tmp_path, exact):
+    data = TEXT.encode()[:-1]
+    payload = part("text/plain", data)
+    if not exact:
+        payload["body"]["size"] += 1
+    mailbox[1]["payload"] = payload
+    path = tmp_path / "body"
+    result, _ = run("message", "--message-id", "m1", "--body-output", path, code=0 if exact else 1)
+    assert "warnings" not in result
+    if exact:
+        assert path.read_bytes() == data
+    else:
+        assert result["next_action"] == "Gmail part size mismatch"
+        assert not path.exists()
+
+
 def test_thread_warnings_are_local(mailbox, run, tmp_path):
     users, message = mailbox
     users.threads.return_value.get.return_value.execute.return_value = {"messages": [
@@ -82,21 +112,26 @@ def test_thread_warnings_are_local(mailbox, run, tmp_path):
         assert Path(row["body_output"]).read_bytes() == TEXT.encode()
 
 
-@pytest.mark.parametrize("failure, error", [("fetch", "ValueError"), ("write", "PermissionError")])
+@pytest.mark.parametrize("failure, error", [
+    ("fetch", "ValueError"), ("truncated", "ValueError"), ("write", "OSError"),
+])
 def test_thread_keeps_exports_around_failure(mailbox, run, tmp_path, monkeypatch, failure, error):
     users, message = mailbox
     middle = inline()
     if failure == "fetch":
         middle["body"] = {"attachmentId": "body", "size": 100}
+    elif failure == "truncated":
+        middle["body"]["data"] = encoded(TEXT.encode()[:-1])
     else:
-        write = cli._write_private
+        class PartialWrite(io.FileIO):
+            def write(self, data):
+                if data == b"private-body":
+                    super().write(data[:1])
+                    raise OSError("private-body")
+                return super().write(data)
 
-        def fail_middle(path, data):
-            if path.name == "0002.txt":
-                raise PermissionError("private-body")
-            write(path, data)
-
-        monkeypatch.setattr(cli, "_write_private", fail_middle)
+        middle = part("text/plain", b"private-body")
+        monkeypatch.setattr(cli.os, "fdopen", PartialWrite)
     users.threads.return_value.get.return_value.execute.return_value = {"messages": [
         dict(message, payload=inline()),
         dict(message, id="m2", payload=middle),
@@ -114,3 +149,42 @@ def test_thread_keeps_exports_around_failure(mailbox, run, tmp_path, monkeypatch
     audit = (tmp_path / "private/log").read_text()
     assert json.loads(audit)["result"] == "error"
     assert TEXT not in audit and "private-body" not in audit
+
+
+def test_thread_stops_fetching_after_refresh_error(mailbox, run, tmp_path):
+    users, message = mailbox
+    remote = {"mimeType": "text/plain", "body": {"attachmentId": "body", "size": 4}}
+    fetch = users.messages.return_value.attachments.return_value.get
+    fetch.return_value.execute.side_effect = api.RefreshError("private-body")
+    users.threads.return_value.get.return_value.execute.return_value = {"messages": [
+        dict(message, payload=remote),
+        dict(message, id="m2", payload=inline()),
+        dict(message, id="m3", payload=remote),
+    ]}
+    directory = tmp_path / "bodies"
+    result, _ = run("thread", "--thread-id", "t1", "--body-output-dir", directory, code=1)
+    fetch.assert_called_once()
+    assert result["failed_message_ids"] == ["m1", "m3"]
+    first, middle, last = result["items"]
+    for row in (first, last):
+        assert row["errors"] == ["RefreshError"] and row["body_output"] is None
+    assert Path(middle["body_output"]).read_bytes() == TEXT.encode()
+
+
+def test_private_file_close_failure_only_removes_new_file(tmp_path, monkeypatch):
+    class FailingClose(io.FileIO):
+        def close(self):
+            super().close()
+            raise OSError("close failed")
+
+    existing = tmp_path / "existing"
+    existing.write_bytes(b"original")
+    partial = tmp_path / "partial"
+    with monkeypatch.context() as patch:
+        patch.setattr(cli.os, "fdopen", FailingClose)
+        with pytest.raises(OSError, match="close failed"):
+            cli._write_private(partial, TEXT.encode())
+        with pytest.raises(FileExistsError):
+            cli._write_private(existing, TEXT.encode())
+    assert not partial.exists()
+    assert existing.read_bytes() == b"original"
