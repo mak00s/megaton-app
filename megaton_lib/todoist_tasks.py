@@ -22,7 +22,7 @@ def _parser():
             "python -m megaton_lib.todoist_tasks complete --task-id TASK_ID --expected-fingerprint HASH --apply --receipt output/complete.json",
             "python -m megaton_lib.todoist_tasks verify --receipt output/task.json",
         ],
-        notes=["Set TODOIST_TOKEN explicitly. No credential discovery or browser/connector fallback.",
+        notes=["Set either TODOIST_TOKEN or TODOIST_TOKEN_FILE. No credential discovery or browser/connector fallback.",
                "Keep receipts private and durable. Never delete an unknown receipt to retry.",
                "Recurring completion requires --expected-occurrence and --expected-fingerprint. Applying update or label requires a confirmed account and private project."],
     )

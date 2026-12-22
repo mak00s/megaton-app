@@ -36,9 +36,62 @@ Do not delete it without checking external callers; use the shared `.venv` above
 
 ## Credentials and Selection
 
-Supply `TODOIST_TOKEN` through the caller's approved local environment/secret
-mechanism. The CLI does not read `.env`, discover tokens in other repos, authorize
-accounts, or use a connector/browser fallback. Do not put the token on a command
+Choose one credential source per process. The task CLI does not read `.env`,
+discover tokens in other repos, start consent or fall back to a connector.
+
+### OAuth file
+
+Use one private file on **one machine**. Never copy, sync or restore an old
+copy of a rotating token file. Two machines refreshing independently can
+reuse a spent refresh token and revoke all grants for that user and app.
+Keep this file and its adjacent lock outside Git and Receipt directories.
+Choose a directory you own (recommended mode `0700`) and a new filename.
+Set `TOKEN_PATH` to that path and use the approved scope and expected user ID.
+
+```bash
+unset TODOIST_TOKEN
+python -m megaton_lib.todoist_auth init --token-file "$TOKEN_PATH" \
+  --client-id CLIENT_ID --scope data:read_write --expected-user-id ACCOUNT_ID
+python -m megaton_lib.todoist_auth status --token-file "$TOKEN_PATH"
+export TODOIST_TOKEN_FILE="$TOKEN_PATH"
+python -m megaton_lib.todoist_tasks list --expected-user-id ACCOUNT_ID
+```
+
+Only run `init` with approval. Include `--redirect-uri` when the app has
+multiple registered redirect URIs. Open the printed URL yourself in a trusted
+browser. At the hidden prompts paste the full redirect URL, or the code followed
+by the returned state, then the client secret. Keep these out of shell history.
+The CLI checks state before exchanging the code once and checks the account
+with `GET /user` before saving. Existing files require explicit `--replace`.
+The file must be a single regular file owned by you with mode `0600`.
+The parent must be owned by you and must forbid group and other writes.
+
+The client checks expiry before each API call and refreshes within five
+minutes of expiry. Only a GET returning HTTP 401 with `error_code=477` can
+trigger one refresh and one replay. A task POST is never replayed, even on
+401. Legacy files without a refresh token use the saved access token directly.
+
+### Refresh recovery
+
+The client locks the sibling `.lock` file, rereads credentials and saves a
+start marker before posting a refresh. A successful rotation replaces both
+tokens and clears the marker. After an interrupted request, timeout, error
+response, malformed success or failed rotation save, inspect `status` offline.
+If a response omits the replacement refresh token, the client keeps the new
+access token and expiry, removes the spent refresh token and retains the marker.
+With a marker, a still-valid access token can be used until expiry or rejection.
+Never clear the marker, reuse a refresh token or remove a live lock file.
+
+When reauthorization is required, confirm the app credentials, account and
+scope, obtain approval and repeat the `todoist_auth init` command above with
+`--replace`. Check `status` again. If a task write was in progress, inspect
+its Receipt and use `verify` only. Reauthorization does not resolve an
+unknown task write.
+
+### Personal API token
+
+Leave `TODOIST_TOKEN_FILE` unset and supply `TODOIST_TOKEN` through the
+caller's approved local secret mechanism. Do not put the token on a command
 line or in a shared log. For an interactive shell an explicitly supplied token
 can be read without shell history (Bash syntax):
 

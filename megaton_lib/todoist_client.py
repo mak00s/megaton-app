@@ -38,6 +38,10 @@ class TodoistError(ValueError):
     """Safe-to-display input, API or receipt error (never an API response body)."""
 
 
+class TodoistAuthError(TodoistError):
+    """OAuth credentials cannot be used safely."""
+
+
 class TodoistAuditError(TodoistError, AuditError):
     """The pre-write audit failed before any POST."""
 
@@ -154,7 +158,7 @@ def _load_receipt(path: Path) -> dict:
 class TodoistClient:
     """Caller-selected tasks only. Writes default to preview and never retry.
 
-    Pass a personal API token explicitly (or use from_env). No token discovery,
+    Pass a personal API token or use from_token_file or from_env. No token discovery,
     browser/connector fallback, or workflow-success-to-task-completion inference.
     """
 
@@ -165,25 +169,53 @@ class TodoistClient:
         if timeout <= 0:
             raise TodoistError("timeout must be positive.")
         self._token = token.strip()
+        self._token_file = None
         self._session = session if session is not None else requests.Session()
         self._timeout = timeout
         self._expected_user_id = _id(expected_user_id) if expected_user_id is not None else None
 
     @classmethod
     def from_env(cls, **kwargs):
+        if "TODOIST_TOKEN_FILE" in os.environ:
+            return cls.from_token_file(os.environ["TODOIST_TOKEN_FILE"], **kwargs)
         return cls(os.environ.get("TODOIST_TOKEN", ""), **kwargs)
 
+    @classmethod
+    def from_token_file(cls, path, *, clock=None, refresh_margin=timedelta(minutes=5), **kwargs):
+        from .todoist_oauth import TokenFile
+
+        if "TODOIST_TOKEN" in os.environ or "token" in kwargs:
+            raise TodoistAuthError("Choose either TODOIST_TOKEN or TODOIST_TOKEN_FILE.")
+        source = TokenFile(path, clock=clock, refresh_margin=refresh_margin)
+        client = cls(source.load_access(), **kwargs)
+        client._token_file = source
+        return client
+
     def _request(self, method: str, path: str, *, params=None, payload=None, request_id=None):
-        headers = {"Authorization": f"Bearer {self._token}"}
-        if request_id:
-            headers["X-Request-Id"] = request_id
-        try:
-            response = self._session.request(
-                method, API_BASE + path, headers=headers, params=params, json=payload,
-                timeout=self._timeout, allow_redirects=False,
-            )
-        except requests.RequestException:
-            raise TodoistError("Todoist request failed; no automatic retry or fallback.") from None
+        def send(access):
+            headers = {"Authorization": f"Bearer {access}"}
+            if request_id:
+                headers["X-Request-Id"] = request_id
+            try:
+                return self._session.request(
+                    method, API_BASE + path, headers=headers, params=params, json=payload,
+                    timeout=self._timeout, allow_redirects=False,
+                )
+            except requests.RequestException:
+                raise TodoistError("Todoist request failed; no automatic retry or fallback.") from None
+
+        source = self._token_file
+        access = source.access(self._session, self._timeout) if source else self._token
+        response = send(access)
+        if source and method == "GET" and response.status_code == 401:
+            try:
+                error = response.json()
+            except ValueError:
+                error = None
+            if isinstance(error, dict) and error.get("error_code") == 477:
+                replacement = source.access(self._session, self._timeout, rejected=access)
+                if replacement is not None:
+                    response = send(replacement)
         if response.status_code not in (200, 201, 204):
             raise TodoistHTTPError(response.status_code)
         if response.status_code == 204:
@@ -565,6 +597,8 @@ class TodoistClient:
                 ).isoformat()
             receipt["write_status"] = "acknowledged"
             receipt["write_finished_at"] = datetime.now(timezone.utc).isoformat()
+        except TodoistAuthError:
+            raise
         except TodoistHTTPError as exc:
             if exc.status in {400, 401, 403, 404, 429}:
                 receipt.update(write_status="rejected", rejection_http_status=exc.status,
@@ -577,6 +611,8 @@ class TodoistClient:
         _save(path, receipt)
         try:
             return self.verify_receipt(path)
+        except TodoistAuthError:
+            raise
         except TodoistError:
             return self._result(receipt, mismatches=["readback_failed"])
 
@@ -667,6 +703,8 @@ class TodoistClient:
             if receipt["action"] == "complete":
                 return self._record_verification(path, receipt, self._verify_completion(receipt))
             observed = self.get_task(receipt["task_id"])
+        except TodoistAuthError:
+            raise
         except TodoistError:
             return self._result(receipt, mismatches=["readback_failed"])
         expected = receipt["expected"]

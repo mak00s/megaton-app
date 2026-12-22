@@ -343,7 +343,8 @@ python -m megaton_lib.gmail_draft verify --account reader@example.com --draft-id
 [Todoist Consumer Runbook](todoist.md) を参照する。
 
 対象の選択、タスク文言、期限、仕事の完了条件は呼び出し元で決める。
-`TODOIST_TOKEN`に個人API tokenを明示設定する（Git・チャット・ログに貼らない）。
+個人 API トークンの `TODOIST_TOKEN` または [OAuth ファイル](todoist.md#oauth-file)の
+`TODOIST_TOKEN_FILE` の一方だけを指定する。秘密は Git・チャット・ログに貼らない。
 操作一覧は `python -m megaton_lib.todoist_tasks --help`。
 
 ```bash
