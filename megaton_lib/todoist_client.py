@@ -272,6 +272,15 @@ class TodoistClient:
             tasks.append(task)
         return tasks
 
+    def _personal_label_names(self) -> set[str]:
+        names = set()
+        for label in self._pages("/labels", "results", {}):
+            if not isinstance(label, dict) or not isinstance(label.get("name"), str):
+                raise TodoistError("Cannot confirm personal Todoist labels.")
+            if label.get("is_deleted", False) is False:
+                names.add(label["name"])
+        return names
+
     def _pages(self, path, key, params):
         seen = set()
         while True:
@@ -418,6 +427,10 @@ class TodoistClient:
             if before["checked"]:
                 raise TodoistError("Task is already completed; verify its existing receipt instead. No write attempted.")
             _id(before.get("project_id"))
+            if action == "complete":
+                assigned_by = before.get("assigned_by_uid")
+                if assigned_by not in (None, "") and str(assigned_by) != account_id:
+                    raise TodoistError("Cannot complete a task assigned by another user.")
             if action == "update" and "due_string" in payload and (before.get("due") or {}).get("is_recurring"):
                 raise TodoistError("Cannot change the due date of a recurring task.")
             if action == 'restore_occurrence':
@@ -447,10 +460,6 @@ class TodoistClient:
                 for task in self.list_tasks(project_id=before.get("project_id"))
             ):
                 raise TodoistError("Task has active subtasks; complete them explicitly before the parent.")
-        if action == "label":
-            labels = before.get("labels")
-            if not isinstance(labels, list) or any(not isinstance(name, str) for name in labels):
-                raise TodoistError("Cannot confirm existing task labels.")
         receipt = {"schema_version": SCHEMA_VERSION, "action": action, "account_id": account_id,
                    "intent_digest": intent, "request_id": str(uuid4()), "payload": payload,
                    "before": before, "write_status": "not_attempted", "task_id": payload.get("task_id"),
@@ -475,6 +484,14 @@ class TodoistClient:
             if (not isinstance(project, dict) or project.get("id") != before["project_id"]
                     or self._shared(project)):
                 raise TodoistError("Update and label require a confirmed private project.")
+        if action == "label":
+            labels = before.get("labels")
+            if not isinstance(labels, list) or any(not isinstance(name, str) for name in labels):
+                raise TodoistError("Cannot confirm existing task labels.")
+            if set(payload["remove"]).difference(labels):
+                raise TodoistError("Cannot remove a label that is not on the task.")
+            if payload["add"] and set(payload["add"]) - self._personal_label_names():
+                raise TodoistError("Create all requested personal labels in Todoist before adding them.")
 
         def details(verified=False):
             project = before or receipt["expected"] or payload

@@ -90,7 +90,10 @@ checks cannot prevent concurrent edits or sharing after the GET.
   recurring schedules. The client refuses `--due` on recurring tasks.
   Readback must match the complete nonempty, nonrecurring `due` returned
   by the POST. Check Todoist's natural language interpretation separately.
-- Repeat `--add` and `--remove` to edit labels. The client posts the complete
+- Create personal labels in Todoist first. The `label` command does not create
+  labels. Preview and apply check each `--add` name against all pages of
+  personal labels. Each `--remove` name must already be on the task.
+  Repeat either option to edit multiple labels. The client posts the complete
   resulting list and compares it without regard to order. The Receipt keeps
   the previous list in `before.labels`.
 
@@ -101,6 +104,12 @@ For compatibility, create, complete, rename and restore-occurrence do not
 fetch sharing state or require an expected account. Check both before use.
 Without an expected account, previews and new attempts include the warning
 `expected_user_id_not_set`.
+We plan to require `expected_user_id` once all consumers are ready.
+
+Completing a task assigned by someone else can notify that person. Both
+preview and apply refuse completion when the task's nonempty `assigned_by_uid`
+differs from the authenticated account ID. A missing, null or empty value
+leaves the existing completion checks unchanged.
 
 ## Write audit
 
@@ -109,7 +118,9 @@ All writes, including create, complete, rename and restore-occurrence, now
 require a pre-write audit entry by default. An unwritable log stops the
 operation with `TodoistAuditError` (a `TodoistError`) before any POST.
 Set `MEGATON_TODOIST_AUDIT_LOG` to a private file to change the path.
-`MEGATON_TODOIST_AUDIT_LOG=off` explicitly disables Todoist logging.
+If logging fails, check that the current user owns the log directory
+(`~/.local/state/megaton` by default) and file, with permissions `0700`
+and `0600` respectively.
 An enabled log must record the attempt before the client claims the Receipt
 and posts once. A failed log append therefore leaves no ambiguous Receipt.
 After Receipt persistence and any readback, a second entry records the status

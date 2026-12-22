@@ -18,11 +18,20 @@ class FakeAPI(Session):
         self.item = task(id="sample", project_id="private", labels=["old", "keep"])
         self.tasks = {"sample": self.item}
         self.project = dict(id="private", name="Example", is_shared=False, is_inbox_project=True)
+        self.personal_labels = ["private-label", "a", "b"]
         self.drift = {}
         self.failure = None
 
     def request(self, method, url, **kwargs):
         path = url.removeprefix(API_BASE)
+        if method == "GET" and path == "/labels":
+            self.calls.append((method, url, kwargs))
+            if kwargs["params"] == {}:
+                data = {"results": [{"name": "old"}, {"name": "keep"}], "next_cursor": "more"}
+            else:
+                assert kwargs["params"] == {"cursor": "more"}
+                data = {"results": [{"name": name} for name in self.personal_labels]}
+            return SimpleNamespace(status_code=200, json=lambda: data)
         if method == "GET" and path in {"/projects", "/projects/private"}:
             self.calls.append((method, url, kwargs))
             data = {"results": [self.project]} if path == "/projects" else self.project
@@ -46,6 +55,52 @@ def client(api, expected="owner"):
 
 def records():
     return [json.loads(line) for line in audit_path("todoist").read_text().splitlines()]
+
+
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize("changes, message", [
+    (dict(add=["private-label", "missing-label"]), "personal labels"),
+    (dict(remove=["private-label"]), "not on the task"),
+])
+def test_invalid_label_change_never_posts(tmp_path, apply, changes, message):
+    api = FakeAPI()
+    path = tmp_path / "edit.json"
+    with pytest.raises(TodoistError, match=message):
+        client(api).set_labels("sample", expected_fingerprint=task_fingerprint(api.item),
+                               apply=apply, receipt_path=path, **changes)
+    assert not api.posts and not path.exists() and not audit_path("todoist").exists()
+
+
+def test_apply_rechecks_personal_labels_after_preview(tmp_path):
+    api = FakeAPI()
+    write, args = prepare(api, "label")
+    assert write(**args)["ok"]
+    api.personal_labels.clear()
+    with pytest.raises(TodoistError, match="personal labels"):
+        write(**args, apply=True, receipt_path=tmp_path / "edit.json")
+    assert not api.posts
+    assert [kwargs["params"] for method, url, kwargs in api.calls
+            if method == "GET" and url == API_BASE + "/labels"] == [{}, {"cursor": "more"}] * 2
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_complete_refuses_other_assigner(tmp_path, apply):
+    api = FakeAPI()
+    api.item["assigned_by_uid"] = "other"
+    path = tmp_path / "complete.json"
+    with pytest.raises(TodoistError, match="assigned by another user"):
+        client(api).complete_task("sample", apply=apply, receipt_path=path)
+    assert not api.posts and not path.exists() and not audit_path("todoist").exists()
+
+
+@pytest.mark.parametrize("fields", [{}, {"assigned_by_uid": None}, {"assigned_by_uid": ""},
+                                    {"assigned_by_uid": "owner"}])
+def test_complete_unassigned_or_self(tmp_path, fields):
+    api = FakeAPI()
+    api.item.update(fields)
+    result = client(api).complete_task("sample", apply=True, receipt_path=tmp_path / "complete.json")
+    assert result["verified"] and len(api.posts) == 1
+    assert api.posts[0][1] == API_BASE + "/tasks/sample/close"
 
 
 CHANGES = dict(content="private-title", description="private-description", priority=3, due_string="tomorrow")
@@ -117,6 +172,9 @@ def test_write_contract(operation, tmp_path):
     if operation == "label":
         assert json.loads(path.read_text())["before"]["labels"] == ["old", "keep"]
     before, after = records()
+    if operation == "label":
+        for row in (before, after):
+            assert all(json.dumps(name) not in json.dumps(row) for name in ("old", "keep", "private-label"))
     assert (before["phase"], after["phase"]) == ("before_write", "result")
     for row in (before, after):
         assert row["operation"] == operation and row["account"] == "owner"

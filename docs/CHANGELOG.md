@@ -6,8 +6,11 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 - Todoist now checks the audit log before all writes, including create,
   complete, rename and restore-occurrence. An unwritable log blocks the POST.
-  Set `MEGATON_TODOIST_AUDIT_LOG` to a private path or explicitly disable
-  logging with `MEGATON_TODOIST_AUDIT_LOG=off`.
+  Check that the current user owns the log directory (default
+  `~/.local/state/megaton`, mode `0700`) and log file (mode `0600`).
+- Todoist complete now refuses tasks assigned by another user to avoid
+  notifying the assigner. Label edits require existing personal labels
+  for additions and labels already on the task for removals.
 - Todoist update and label check project privacy at preview and apply,
   require full options and `.json` Receipts, and verify due edits against
   the POST response. Clearing dates and editing recurring dates are unsupported.
