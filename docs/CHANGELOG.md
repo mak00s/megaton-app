@@ -4,6 +4,9 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Add [Calendar](calendar.md) and [Drive](drive.md) reads and guarded personal
+  writes with previews, one-shot apply and readback verification.
+
 - Todoist now checks the audit log before all writes, including create,
   complete, rename and restore-occurrence. An unwritable log blocks the POST.
   Check that the current user owns the log directory (default

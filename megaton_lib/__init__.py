@@ -60,6 +60,11 @@ Reporting & delivery:
     audit_log        : private JSONL audit records for service adapters
     service_guard    : declared operations, account checks and one-shot writes
     google_write     : Google API transport for one-shot writes
+    google_personal  : shared Calendar and Drive OAuth and CLI helpers
+    calendar_client  : Calendar reads and personal event writes
+    calendar_events  : Calendar JSON CLI
+    drive_client     : Drive reads and private file writes
+    drive_files      : Drive JSON CLI
     report_gmail_draft: build Gmail drafts from execution summaries
     gmail_client     : user-OAuth message reads and draft-only reply/update/verification
     gmail_audit      : private Gmail CLI operation records

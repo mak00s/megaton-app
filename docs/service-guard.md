@@ -18,6 +18,11 @@ visible to others, or assigning work to another person. These actions can
 effectively send, publish or change permissions. Propose an allow-list change
 in a PR before adding any such operation.
 
+[Calendar](calendar.md) maps solo primary event insertion to `create` and
+conditional patch to `update`. [Drive](drive.md) maps private uploads to
+`create` and content replacement or rename to `update`. Neither adapter
+declares `label`. Both require an enabled audit log for apply.
+
 Todoist maps completion, rename, occurrence restoration and field edits to
 `update`, and label changes to `label`. Shared projects are outside scope.
 Only the new `update` and `label` commands enforce project privacy at runtime.
