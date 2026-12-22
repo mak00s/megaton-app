@@ -29,7 +29,7 @@ def _parser():
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("list", "get", "create", "complete", "rename", "restore-occurrence", "verify",
                  "projects", "completed", "update", "label"):
-        sub = commands.add_parser(name)
+        sub = commands.add_parser(name, allow_abbrev=name not in {"update", "label"})
         sub.add_argument("--expected-user-id", help="Todoist account identity guard. Required to apply update or label.")
         if name in {"get", "complete", "rename", "restore-occurrence", "update", "label"}:
             sub.add_argument("--task-id", required=True, help="Explicit Todoist task ID, not a title or URL.")

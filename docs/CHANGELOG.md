@@ -4,6 +4,14 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Todoist now checks the audit log before all writes, including create,
+  complete, rename and restore-occurrence. An unwritable log blocks the POST.
+  Set `MEGATON_TODOIST_AUDIT_LOG` to a private path or explicitly disable
+  logging with `MEGATON_TODOIST_AUDIT_LOG=off`.
+- Todoist update and label check project privacy at preview and apply,
+  require full options and `.json` Receipts, and verify due edits against
+  the POST response. Clearing dates and editing recurring dates are unsupported.
+
 - Add Todoist project and completion listings, reviewed private task edits
   and label changes. Audit write attempts and verification results alongside
   the existing private Receipts.

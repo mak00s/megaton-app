@@ -13,7 +13,7 @@ from uuid import uuid4
 
 import requests
 
-from .audit_log import write_audit
+from .audit_log import AuditError, write_audit
 from .service_guard import (
     NO_READBACK, AccountMismatchError, Operation, ServiceGuard, WriteOutcomeUnknown,
 )
@@ -36,6 +36,10 @@ MAX_COMPLETED_WINDOW = timedelta(days=89)
 
 class TodoistError(ValueError):
     """Safe-to-display input, API or receipt error (never an API response body)."""
+
+
+class TodoistAuditError(TodoistError, AuditError):
+    """The pre-write audit failed before any POST."""
 
 
 class TodoistHTTPError(TodoistError):
@@ -401,6 +405,8 @@ class TodoistClient:
         account_id = self.account()["id"]
         intent = _digest({"account_id": account_id, "action": action, "payload": payload})
         path = Path(receipt_path).expanduser() if receipt_path is not None else None
+        if strict and path is not None and path.suffix != ".json":
+            raise TodoistError("Update and label require a Receipt filename ending in .json.")
         if path is not None and path.exists():
             receipt = _load_receipt(path)
             if receipt["intent_digest"] != intent or receipt["account_id"] != account_id:
@@ -412,6 +418,8 @@ class TodoistClient:
             if before["checked"]:
                 raise TodoistError("Task is already completed; verify its existing receipt instead. No write attempted.")
             _id(before.get("project_id"))
+            if action == "update" and "due_string" in payload and (before.get("due") or {}).get("is_recurring"):
+                raise TodoistError("Cannot change the due date of a recurring task.")
             if action == 'restore_occurrence':
                 due = before.get('due') or {}
                 if (not due.get('is_recurring') or due.get('date') != payload['expected_due']
@@ -462,7 +470,7 @@ class TodoistClient:
 
         if apply and path is None:
             raise TodoistError("apply requires a durable receipt_path; never delete an unknown receipt to retry.")
-        if apply and strict:
+        if strict:
             project = self._request("GET", f"/projects/{before['project_id']}")
             if (not isinstance(project, dict) or project.get("id") != before["project_id"]
                     or self._shared(project)):
@@ -491,6 +499,8 @@ class TodoistClient:
         try:
             result = GUARD.run_write(operation, account=account_id, apply=apply, preview=preview,
                                      write=write, readback=NO_READBACK, details=details(), record_result=False)
+        except AuditError as exc:
+            raise TodoistAuditError(f"{exc}. No POST was made.") from None
         except WriteOutcomeUnknown as exc:
             # Transport outcomes are handled in _post_and_verify. Preserve local I/O errors.
             raise exc.original from None
@@ -512,6 +522,8 @@ class TodoistClient:
                                          payload=changes, request_id=receipt["request_id"])
                 self._validate_task(response, payload["task_id"])
                 receipt["expected"] = {**before, **{k: v for k, v in changes.items() if k != "due_string"}}
+                if "due_string" in changes:
+                    receipt["expected"]["due"] = response.get("due")
             elif action == 'restore_occurrence':
                 expected = {**before, 'due': {**before['due'], 'date': payload['occurrence_date']}}
                 response = self._request('POST', '/sync', payload={'commands': [{
@@ -646,8 +658,9 @@ class TodoistClient:
         for key in keys:
             value = observed.get(key)
             if key == "due" and receipt["action"] == "update" and "due_string" in receipt["payload"]:
-                # Todoist interprets natural language, including explicit clearing.
-                if key not in observed or value == receipt["before"].get(key):
+                due = expected.get(key)
+                if (not isinstance(due, dict) or not due.get("date")
+                        or due.get("is_recurring", False) is not False or value != due):
                     mismatches.append(key)
             elif key == "labels" and receipt["action"] == "label":
                 if (not isinstance(value, list) or not all(isinstance(x, str) for x in value)

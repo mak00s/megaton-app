@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -32,7 +33,9 @@ class FakeAPI(Session):
         response = super().request(method, url, **kwargs)
         if method == "POST" and path == "/tasks/sample":
             if self.item.pop("due_string", None):
-                self.item["due"] = {"date": "2030-01-01"}
+                self.item["due"] = {"date": "2030-01-01", "is_recurring": False}
+                saved = deepcopy(self.item)
+                response = SimpleNamespace(status_code=200, json=lambda: saved)
             self.item.update(self.drift)
         return response
 
@@ -85,17 +88,24 @@ def prepare(api, operation, expected="owner"):
 def test_write_contract(operation, tmp_path):
     api = FakeAPI()
     write, args = prepare(api, operation)
-    path = tmp_path / "receipt"
+    path = tmp_path / "receipt.json" if operation in {"update", "label"} else tmp_path / "receipt"
+
+    def project_checks():
+        return sum(method == "GET" and url == API_BASE + "/projects/private"
+                   for method, url, _ in api.calls)
+
+    strict = operation in {"update", "label"}
     assert write(**args)["write_status"] == "not_attempted"
+    assert project_checks() == (1 if strict else 0)
     assert not api.posts and not audit_path("todoist").exists()
     result = write(**args, apply=True, receipt_path=path)
     assert result["verified"]
+    assert project_checks() == (2 if strict else 0)
     assert write(**args, apply=True, receipt_path=path)["verified"]
     effect, endpoint, body = WRITES[operation]
     assert GUARD.operation(operation).effects == (effect,)
     assert all(method in {"GET", "POST"} for method, _, _ in api.calls)
-    assert sum(url == API_BASE + "/projects/private" for _, url, _ in api.calls) == int(
-        operation in {"update", "label"})
+    assert project_checks() == (2 if strict else 0)
     [(_, url, kwargs)] = api.posts
     assert url == API_BASE + endpoint
     assert kwargs["headers"]["X-Request-Id"] == result["request_id"]
@@ -121,7 +131,7 @@ def test_wrong_account_never_posts(operation, tmp_path):
     api = FakeAPI()
     write, args = prepare(api, operation, "OWNER")
     with pytest.raises(TodoistError, match="expected_user_id"):
-        write(**args, apply=True, receipt_path=tmp_path / "receipt")
+        write(**args, apply=True, receipt_path=tmp_path / "receipt.json")
     assert not api.posts
 
 
@@ -137,7 +147,7 @@ def test_strict_preconditions(operation, case, tmp_path):
     if case == "unknown":
         api.project.pop("is_shared")
     with pytest.raises(TodoistError):
-        write(**args, apply=True, receipt_path=tmp_path / "receipt")
+        write(**args, apply=True, receipt_path=tmp_path / "receipt.json")
     assert not api.posts and not audit_path("todoist").exists()
 
 
@@ -149,7 +159,7 @@ def test_readback_drift(operation, field, value, tmp_path):
     api = FakeAPI()
     api.drift = {field: value}
     write, args = prepare(api, operation)
-    result = write(**args, apply=True, receipt_path=tmp_path / "receipt")
+    result = write(**args, apply=True, receipt_path=tmp_path / "receipt.json")
     assert not result["verified"] and result["mismatches"] == [field]
     assert records()[-1]["result"] == "error" and not records()[-1]["verified"]
 
@@ -218,6 +228,6 @@ def test_new_commands(monkeypatch, capsys, tmp_path):
     assert api.calls[-1][2]["params"]["project_id"] == "private"
     for operation, flags in [("update", ["--description", "new"]), ("label", ["--add", "a", "--add", "b"])]:
         assert run(operation, "--task-id", "sample", "--expected-fingerprint", task_fingerprint(api.item),
-                   "--apply", "--receipt", str(tmp_path / operation), *flags)["verified"]
+                   "--apply", "--receipt", str(tmp_path / f"{operation}.json"), *flags)["verified"]
     assert api.item["labels"] == ["old", "keep", "a", "b"]
     assert api.item["description"] == "new"

@@ -1311,7 +1311,7 @@ account before task access. IDs are opaque strings, never converted to integers.
 | --- | --- |
 | `list_tasks(label=None, project_id=None)` | Active tasks, all cursor pages; invalid/repeated cursors fail rather than return partial results. |
 | `list_projects()` | All pages of projects with `id`, `name`, `is_shared` and `is_inbox_project`. |
-| `update_task(task_id, expected_fingerprint=..., content=None, description=None, priority=None, due_string=None, apply=False, receipt_path=None)` | Supply at least one field. Readback checks values and unchanged fields. For `due_string` it checks only that `due` changed. |
+| `update_task(task_id, expected_fingerprint=..., content=None, description=None, priority=None, due_string=None, apply=False, receipt_path=None)` | Supply at least one field. Readback checks values and unchanged fields. For `due_string` it requires a nonempty, nonrecurring `due` matching the POST response. Recurring tasks cannot accept `due_string`. |
 | `set_labels(task_id, expected_fingerprint=..., add=(), remove=(), apply=False, receipt_path=None)` | Replace labels with the reviewed list plus additions minus removals. Receipt retains `before.labels`. |
 | `get_task(task_id)` | Explicit ID, validated `checked` boolean and `is_deleted=false`. Completed tasks may return 404 (documented) or 200 with `checked=true` (observed live); neither alone proves receipt completion. |
 | `list_completed_tasks(since=..., until=..., project_id=None)` | Read-only completed-task history by completion time. `since`/`until` are timezone-aware datetimes; the range must be positive and at most 89 days (the endpoint allows about three months). Every item must have `completed_at` inside `[since, until)`. Use it as positive completion evidence; a missing active task proves nothing. |
@@ -1338,8 +1338,9 @@ Which task, period, wording and receipt folder to use remain consumer policy.
 
 Run `python -m megaton_lib.todoist_tasks` with `list`, `get`, `projects`,
 `completed`, `create`, `complete`, `rename`, `restore-occurrence`, `update`, `label` or `verify`.
-Applying `update` or `label` requires a reviewed fingerprint, confirmed private
-project and expected account (`--expected-user-id` or `TODOIST_EXPECTED_USER_ID`).
+Preview and apply for `update` and `label` require a reviewed fingerprint,
+a confirmed private project and full option names. Apply also requires a
+`.json` Receipt and expected account (`--expected-user-id` or `TODOIST_EXPECTED_USER_ID`).
 All writes use the [Todoist write audit](todoist.md#write-audit) configured by
 `MEGATON_TODOIST_AUDIT_LOG` and require a private Receipt.
 Recovery CLI: `restore-occurrence --task-id ID --expected-due YYYY-MM-DD

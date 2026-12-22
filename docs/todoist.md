@@ -76,15 +76,20 @@ completion time, includes the start and excludes the end. Supply timestamps
 with offsets up to 89 days apart. The project filter is optional.
 
 Use a fresh fingerprint from `get` for each edit. Preview first. After approval,
-repeat the reviewed command with `--apply --receipt PRIVATE_PATH`. Both edits
-require a matching account on apply (`--expected-user-id` takes precedence over
-`TODOIST_EXPECTED_USER_ID`) and a GET confirming a private project. These
+repeat the reviewed command with `--apply --receipt PRIVATE_PATH.json`.
+Use full option names for `update` and `label`. Receipt filenames must end
+in `.json` so completion can detect unresolved edits. Each preview and apply
+checks that the project is private. Shared or unknown status stops the edit.
+Apply also requires a matching account (`--expected-user-id` takes precedence over
+`TODOIST_EXPECTED_USER_ID`). These
 checks cannot prevent concurrent edits or sharing after the GET.
 
 - `update` accepts one or more of `--content`, `--description`, `--priority`
   (1–4) and `--due`. Readback checks the requested values and preservation
-  of other reviewed fields. For natural language dates it only confirms
-  that `due` changed. Check Todoist's interpretation separately.
+  of other reviewed fields. Phase 1 excludes clearing dates and changing
+  recurring schedules. The client refuses `--due` on recurring tasks.
+  Readback must match the complete nonempty, nonrecurring `due` returned
+  by the POST. Check Todoist's natural language interpretation separately.
 - Repeat `--add` and `--remove` to edit labels. The client posts the complete
   resulting list and compares it without regard to order. The Receipt keeps
   the previous list in `before.labels`.
@@ -100,7 +105,11 @@ Without an expected account, previews and new attempts include the warning
 ## Write audit
 
 The default private log is `~/.local/state/megaton/todoist-audit.jsonl`.
-`MEGATON_TODOIST_AUDIT_LOG` overrides the path (`off` disables this log).
+All writes, including create, complete, rename and restore-occurrence, now
+require a pre-write audit entry by default. An unwritable log stops the
+operation with `TodoistAuditError` (a `TodoistError`) before any POST.
+Set `MEGATON_TODOIST_AUDIT_LOG` to a private file to change the path.
+`MEGATON_TODOIST_AUDIT_LOG=off` explicitly disables Todoist logging.
 An enabled log must record the attempt before the client claims the Receipt
 and posts once. A failed log append therefore leaves no ambiguous Receipt.
 After Receipt persistence and any readback, a second entry records the status
