@@ -252,6 +252,10 @@ python -m megaton_lib.gmail_draft labels --account reader@example.com
 python -m megaton_lib.gmail_draft label --account reader@example.com --message-id MESSAGE_ID --star
 ```
 
+`message --body-output` と `thread --body-output-dir` で書き出した本文は UTF-8。HTML 内の文字コード宣言は書き換えない。
+スレッドの一部で保存に失敗しても、成功したファイルは残る。終了コードが 1 の場合は
+`failed_message_ids` と各行の `errors` を確認し、必要なメールだけを `message` で新しいファイルに保存する。
+
 転送は新しい下書きを作り、元の添付を引き継ぐ。外す場合は `--no-attachments` を使う。
 ラベル変更は 1 メッセージまたは 1 スレッドを対象とする。変更予定を確認し、承認された操作だけに `--apply` を付ける。
 結果の `url` でスレッドまたはメッセージを確認できる。`draft_url_unverified` は下書きを直接開くための未確認の URL。

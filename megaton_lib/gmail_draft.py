@@ -139,8 +139,26 @@ def _attachments(args):
 
 def _write_private(path, data):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as output:
-        output.write(data)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(data)
+    except OSError:
+        # Only remove an incomplete file after exclusive creation succeeded.
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _save_body(client, view, row, path, *, index=None, body_format=None):
+    warnings = []
+    kind, data = client.export_body(view, body_format, body_warnings=warnings)
+    if index is not None:
+        path = path / f"{index:04d}.{'txt' if kind == 'plain' else 'html'}"
+    _write_private(path, data)
+    row["body_output"] = str(path)
+    if index is None:
+        row["body_format"] = kind
+    if warnings:
+        row["warnings"] = warnings
 
 
 def _read(client, args):
@@ -154,16 +172,28 @@ def _read(client, args):
     if args.command == "thread":
         views = client.thread_views(args.thread_id)
         rows = [view.summary() for view in views]
+        result = {"thread_id": args.thread_id, "items": rows}
         directory = args.body_output_dir
         if directory:
+            from .gmail_client import GmailValidationError
+
             directory.mkdir(mode=0o700)
+            failures = []
             for index, (view, row) in enumerate(zip(views, rows), 1):
-                if row["has_body"]:
-                    kind, data = client.export_body(view)
-                    path = directory / f"{index:04d}.{'txt' if kind == 'plain' else 'html'}"
-                    _write_private(path, data)
-                    row["body_output"] = str(path)
-        return {"thread_id": args.thread_id, "items": rows}
+                if not row["has_body"]:
+                    continue
+                try:
+                    _save_body(client, view, row, directory, index=index)
+                except Exception as exc:
+                    # Match the CLI error contract without exposing exception text.
+                    error = "ValueError" if type(exc) is GmailValidationError else type(exc).__name__
+                    row.update(body_output=None, errors=[error])
+                    failures.append(row)
+            if failures:
+                result.update(ok=False, exit_code=1,
+                              failed_message_ids=[row["message_id"] for row in failures],
+                              errors=list(dict.fromkeys(row["errors"][0] for row in failures)))
+        return result
     view = client.message_view(args.message_id)
     row = view.summary()
     if args.command == "attachment":
@@ -173,9 +203,7 @@ def _read(client, args):
         _write_private(args.output, data)
         row.update(output=str(args.output), size=len(data), sha256=hashlib.sha256(data).hexdigest())
     elif args.body_output:
-        kind, data = client.export_body(view, args.body_format)
-        _write_private(args.body_output, data)
-        row.update(body_output=str(args.body_output), body_format=kind)
+        _save_body(client, view, row, args.body_output, body_format=args.body_format)
     return row
 
 

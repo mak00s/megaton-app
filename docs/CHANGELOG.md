@@ -4,6 +4,12 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Gmail message and thread exports now preserve UTF-8 text when Gmail
+  reports the original charset's byte count. An unexplained size difference
+  produces a warning on the affected message.
+- Gmail thread exports keep successful files after a per-message failure,
+  list the failed message IDs and exit with status 1.
+
 - Add [Calendar](calendar.md) and [Drive](drive.md) reads and guarded personal
   writes with previews, one-shot apply and readback verification.
 
