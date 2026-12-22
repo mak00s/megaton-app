@@ -21,6 +21,7 @@ from typing import Any
 
 from .todoist_client import (
     API_BASE,
+    RECEIPT_ACTIONS,
     SCHEMA_VERSION,
     TodoistClient,
     TodoistError,
@@ -145,6 +146,9 @@ def _metadata_verified(prior: dict, siblings: list[Path], client: TodoistClient)
         except (TypeError, ValueError, AttributeError):
             pass
         raise TodoistError('Invalid verification record; inspect the original Receipt.')
+    if prior["action"] in {"update", "label"}:
+        # These actions always support verified_at. Require direct readback.
+        return False
     # Old Receipts predate verified_at. A later verified completion whose before
     # snapshot exactly matches the metadata write proves the old transition.
     for sibling in siblings:
@@ -185,14 +189,14 @@ def _guard_prior_attempts(path: Path, task_id: str, account_id: str,
                 raise TypeError
             if (prior.get("schema_version") != SCHEMA_VERSION
                     or not isinstance(prior.get("account_id"), str)
-                    or prior.get("action") not in {"create", "complete", "restore_occurrence", "rename"}
+                    or prior.get("action") not in RECEIPT_ACTIONS
                     or prior.get("write_status") not in {"unknown", "acknowledged", "rejected"}
                     or (prior["action"] != "create" and not isinstance(prior["payload"].get("task_id"), str))):
                 raise ValueError
         except (OSError, ValueError, TypeError):
             raise TodoistError("Unreadable prior Receipt; inspect before another write.") from None
         if (prior.get('account_id') == account_id
-                and prior.get('action') in {'rename', 'restore_occurrence'}
+                and prior.get('action') in {'rename', 'restore_occurrence', 'update', 'label'}
                 and prior['payload']['task_id'] == task_id
                 and prior['write_status'] != 'rejected'):
             if prior['write_status'] == 'unknown':

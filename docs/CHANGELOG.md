@@ -7,6 +7,21 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 - Add [Calendar](calendar.md) and [Drive](drive.md) reads and guarded personal
   writes with previews, one-shot apply and readback verification.
 
+- Todoist now checks the audit log before all writes, including create,
+  complete, rename and restore-occurrence. An unwritable log blocks the POST.
+  Check that the current user owns the log directory (default
+  `~/.local/state/megaton`, mode `0700`) and log file (mode `0600`).
+- Todoist complete now refuses tasks assigned by another user to avoid
+  notifying the assigner. Label edits require existing personal labels
+  for additions and labels already on the task for removals.
+- Todoist update and label check project privacy at preview and apply,
+  require full options and `.json` Receipts, and verify due edits against
+  the POST response. Clearing dates and editing recurring dates are unsupported.
+
+- Add Todoist project and completion listings, reviewed private task edits
+  and label changes. Audit write attempts and verification results alongside
+  the existing private Receipts.
+
 - Share operation checks, private audit logging and one-shot Google API
   writes across service adapters. Gmail audit records now include `service`.
   Set `MEGATON_AUDIT_DIR` to choose a shared audit directory.
