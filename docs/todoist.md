@@ -91,10 +91,23 @@ The client locks the sibling `.lock` file, rereads credentials and saves a
 start marker before posting a refresh. A successful rotation replaces both
 tokens and clears the marker. After an interrupted request, timeout, error
 response, malformed success or failed rotation save, inspect `status` offline.
+
+If the client reports **No refresh request was sent**, the connection failed
+before the request could reach Todoist. The client cleared the marker and
+kept the original refresh token. Run the command again later without
+reauthorizing. There is no automatic retry. If a task was already posted
+and only its readback failed, use `verify` with the existing Receipt.
+
+This recovery applies only to a connection timeout or a confirmed failure
+to establish a new connection, including DNS resolution failure and
+connection refusal. Read timeouts, disconnects, TLS and proxy errors leave
+the outcome uncertain. If clearing the marker fails, inspect `status`
+and follow the reauthorization guidance below.
+
 If a response omits the replacement refresh token, the client keeps the new
 access token and expiry, removes the spent refresh token and retains the marker.
 With a marker, a still-valid access token can be used until expiry or rejection.
-Never clear the marker, reuse a refresh token or remove a live lock file.
+Never manually clear the marker, resubmit a spent refresh token or remove a live lock file.
 After a forced shutdown, never restore credentials from leftover `.todoist-*`
 temporary files. Once all writers have stopped, remove the abandoned temporary
 files from the private token directory and check `todoist_auth status`.
@@ -104,6 +117,10 @@ scope, obtain approval and repeat the `todoist_auth init` command above with
 `--replace`. Check `status` again. If a task write was in progress, inspect
 its Receipt and use `verify` only. Reauthorization does not resolve an
 unknown task write.
+
+### Pending live verification
+
+The authorization code exchange omits `grant_type=authorization_code` as in Todoist's documented example. The error list suggests the parameter may be accepted, but this has not been verified live.
 
 ### Personal API token
 

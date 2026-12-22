@@ -42,6 +42,10 @@ class TodoistAuthError(TodoistError):
     """OAuth credentials cannot be used safely."""
 
 
+class TodoistRefreshNotSent(TodoistAuthError):
+    """The refresh never reached Todoist and the original grant is still usable."""
+
+
 class TodoistAuditError(TodoistError, AuditError):
     """The pre-write audit failed before any POST."""
 
@@ -541,7 +545,7 @@ class TodoistClient:
         try:
             write_access = self._access_token() if apply else None
         except TodoistAuthError as exc:
-            raise TodoistAuthError(f"No task POST was made. {exc}") from None
+            raise type(exc)(f"No task POST was made. {exc}") from None
 
         def write():
             # Audit first so an unavailable log cannot strand an unattempted Receipt.
