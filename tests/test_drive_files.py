@@ -95,7 +95,7 @@ def api(monkeypatch, tmp_path, capsys):
         ("meta", ["files.get"]),
         ("export", ["files.get", "files.get_media"]),
         ("create", ["files.get", "files.generateIds", "files.create", "files.get"]),
-        ("update", ["files.get", "files.update", "files.get"]),
+        ("update", ["files.get", "files.get", "files.update", "files.get"]),
     ],
 )
 def test_contract(api, name, methods, tmp_path):
@@ -281,8 +281,11 @@ def test_file_grant_requires_creation_marker(api):
 def test_metadata_only(api):
     api.grants = {cli.common.PREFIX + "drive.metadata.readonly"}
     api.invoke("meta", *FILE)
+    api.invoke("search")
+    api.invoke("search", "--name-contains", "report")
+    assert api.calls[-1][1]["q"] == "trashed = false and name contains 'report'"
     api.calls.clear()
-    api.invoke("search", ok=False)
+    api.invoke("search", "--text-contains", "report", ok=False)
     api.invoke("update", *UPDATE, "--apply", ok=False)
     assert not api.calls
 

@@ -25,6 +25,10 @@ Writes preview by default. Review before adding `--apply`. Each create run
 generates its own ID. Keep the apply result or audit ID for an event lookup
 if verification fails. Never replay an uncertain write. Preserve the quotes
 inside the etag for update (If-Match). Only solo, self-organized default
-events on primary are supported. No invitations, responses, guest edits,
+events on primary are supported. Updates reject any attendee, even the
+organizer alone, and both recurring series and individual occurrences.
+Creation has no recurrence option. No invitations, responses, guest edits,
 moves, deletion or ACL changes. Both insert and patch use sendUpdates=none.
+This suppresses updates to other people. Personal reminders still use the
+calendar defaults on creation. Updates leave existing reminders unchanged.
 Check calendar sharing separately. Existing viewers may see personal events.

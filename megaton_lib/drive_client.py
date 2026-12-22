@@ -5,16 +5,20 @@ from io import BytesIO
 import mimetypes
 import os
 from pathlib import Path
+from uuid import uuid4
 
+from .audit_log import write_audit
 from .google_personal import PREFIX, InputError, pages
+from .service_guard import ReadbackFailed, WriteOutcomeUnknown
 
 _WRITE = ("drive.file", "drive")
 _READ = ("drive.readonly", *_WRITE)
+_METADATA = ("drive.metadata.readonly", "drive.metadata", *_READ)
 SCOPES = {
-    "search": (_READ,),
-    "meta": (("drive.metadata.readonly", "drive.metadata", *_READ),),
+    "search": lambda args: (_READ if args.text_contains is not None else _METADATA,),
+    "meta": (_METADATA,),
     "export": (_READ,),
-    "permissions": (_READ,),
+    "permissions": (_METADATA,),
     "create": (_WRITE,),
     "update": (_WRITE,),
 }
@@ -39,6 +43,10 @@ FORMATS = {
 UPLOAD_LIMIT = 5_000_000
 EXPORT_LIMIT = 10_000_000
 CREATOR_KEY = "megatonDriveFiles"
+
+
+class DriveWriteSkipped(InputError):
+    """The final check stopped the operation before the mutation request."""
 
 
 def identity(api):
@@ -89,10 +97,28 @@ def _export(api, args):
         raise InputError("Export exceeds 10 MB.")
     if not native and len(data) != int(meta["size"]):
         raise InputError("File size changed during download.")
-    fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(data)
+    _save_export(Path(args.output), data)
     return {"file_id": args.file_id, "bytes": len(data)}
+
+
+def _save_export(path, data):
+    # Pin the directory for creation, publication and cleanup. link never replaces.
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        temp = f".drive-{uuid4().hex}.tmp"
+        fd = os.open(
+            temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory
+        )
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.link(temp, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+        finally:
+            os.unlink(temp, dir_fd=directory)
+    finally:
+        os.close(directory)
 
 
 def _private(meta):
@@ -142,16 +168,21 @@ def run(api, args, result, guard):
 
     name = args.command
     if name == "search":
-        return {
-            "items": pages(
-                api.files().list,
-                "files",
-                args.limit,
-                q=_query(args),
-                fields=f"nextPageToken,files({FIELDS})",
-                pageSize=min(args.limit, 1000),
-            )
-        }
+        items = pages(
+            api.files().list,
+            "files",
+            args.limit,
+            corpora="user",
+            spaces="drive",
+            includeItemsFromAllDrives=False,
+            q=_query(args),
+            fields=f"nextPageToken,files({FIELDS})",
+            pageSize=min(args.limit, 1000),
+        )
+        for item in items:
+            item.setdefault("ownedByMe", None)
+            item.setdefault("shared", None)
+        return {"items": items}
     if name == "meta":
         return {"file": _meta(api, args.file_id)}
     if name == "permissions":
@@ -173,6 +204,8 @@ def run(api, args, result, guard):
         raise InputError("File name cannot be blank.")
     media, checksum = _upload(args.input) if args.input is not None else (None, None)
     body = {}
+    preview = {}
+    expected_type = None
     if creating:
         parent = _checked(api, "root" if args.parent_id is None else args.parent_id)
         if parent.get("mimeType") != FOLDER:
@@ -186,6 +219,7 @@ def run(api, args, result, guard):
         )
         if args.convert:
             body["mimeType"] = CONVERSIONS[args.convert]
+            expected_type = body["mimeType"]
             checksum = None
         elif args.apply:
             # Drive does not accept pre-generated IDs for Workspace imports.
@@ -201,15 +235,20 @@ def run(api, args, result, guard):
         expected_name = body["name"]
     else:
         file_id = args.file_id
-        current = _checked(
-            api, file_id, require_creator=PREFIX + "drive" not in args.grants
+        require_creator = PREFIX + "drive" not in args.grants
+        preview.update(
+            scope="drive.file" if require_creator else "drive",
+            requires_creator_marker=require_creator,
         )
+        current = _checked(api, file_id, require_creator=require_creator)
         if not args.expected_version or current.get("version") != args.expected_version:
             raise InputError("File changed. Read meta again.")
-        parents = current.get("parents")
+        parents = list(current.get("parents") or [])
         if not parents or current["mimeType"] in (FOLDER, NATIVE + "shortcut"):
             raise InputError("Expected a file with a known parent.")
         native = current["mimeType"].startswith(NATIVE)
+        if native:
+            expected_type = current["mimeType"]
         if native and media:
             raise InputError("Only rename is supported for Workspace files.")
         if args.name is not None:
@@ -223,6 +262,22 @@ def run(api, args, result, guard):
                 raise InputError("Cannot verify existing checksum.")
 
     result["file_id"] = file_id
+    preview.update(body, md5Checksum=checksum)
+
+    def recheck():
+        if creating:
+            if args.parent_id is not None:
+                latest = _checked(api, parents[0])
+                if latest.get("mimeType") != FOLDER:
+                    raise InputError("Parent is no longer a folder.")
+        else:
+            latest = _checked(api, file_id, require_creator=require_creator)
+            if (
+                latest.get("version") != args.expected_version
+                or latest.get("parents") != parents
+                or latest.get("mimeType") != current["mimeType"]
+            ):
+                raise InputError("File changed.")
 
     def write():
         params = dict(body=body, fields="id")
@@ -233,6 +288,12 @@ def run(api, args, result, guard):
             if creating
             else api.files().update(fileId=file_id, **params)
         )
+        try:
+            recheck()
+        except Exception:
+            raise DriveWriteSkipped(
+                "直前の確認に失敗したため書き込んでいません。対象を再確認してください。"
+            ) from None
         return execute_once(request)
 
     def readback(response):
@@ -247,22 +308,53 @@ def run(api, args, result, guard):
             and saved.get("name") == expected_name
             and saved.get("parents") == parents
             and (checksum is None or saved.get("md5Checksum") == checksum)
-            and (
-                not creating
-                or not args.convert
-                or saved.get("mimeType") == body["mimeType"]
-            )
+            and (expected_type is None or saved.get("mimeType") == expected_type)
         ):
-            return {"file": saved}
+            if checksum is None:
+                return {
+                    "file": saved,
+                    "verification": "metadata_only",
+                    "next_action": "メタデータのみ確認しました。ファイルを開き、中身を目で確認してください。",
+                }
+            return {"file": saved, "verification": "content_checksum"}
         return None
 
     details = {"file_id": file_id, "parent_id": parents[0]}
-    return guard.run_write(
-        name,
-        account=result["account"],
-        apply=args.apply,
-        details=details,
-        preview=lambda: {"preview": {**body, "md5Checksum": checksum}},
-        write=write,
-        readback=readback,
-    )
+
+    def record(applied, exception=None):
+        write_audit(
+            guard.service,
+            operation=name,
+            account=result["account"],
+            apply=True,
+            phase="result",
+            ok=exception is None,
+            count=int(exception is None),
+            exception=exception,
+            details={**details, "file_id": result["file_id"], "applied": applied},
+        )
+
+    # The guard snapshots details before the upload. Only readback knows an import's ID.
+    try:
+        data = guard.run_write(
+            name,
+            account=result["account"],
+            apply=args.apply,
+            details=details,
+            preview=lambda: {"preview": preview},
+            write=write,
+            readback=readback,
+            record_result=False,
+        )
+    except WriteOutcomeUnknown as exc:
+        if isinstance(exc.original, DriveWriteSkipped):
+            record(False, exc.exception_type)
+            raise exc.original from None
+        record(None, exc.exception_type)
+        raise
+    except ReadbackFailed as exc:
+        record(True, exc.exception_type)
+        raise
+    if args.apply:
+        record(True)
+    return data

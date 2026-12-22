@@ -116,9 +116,10 @@ def main(argv, parser, guard, client):
     try:
         args = parser.parse_args(argv)
         name = args.command
-        api, expected, args.grants = connect(
-            guard.service, args.account, client.SCOPES[name]
-        )
+        requirements = client.SCOPES[name]
+        if callable(requirements):
+            requirements = requirements(args)
+        api, expected, args.grants = connect(guard.service, args.account, requirements)
         result["account"] = guard.check_account(expected, client.identity(api))
         if guard.is_write(name):
             if args.apply and audit_log.audit_path(guard.service) is None:

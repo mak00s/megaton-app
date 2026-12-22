@@ -4,6 +4,7 @@ from datetime import date, datetime
 from uuid import uuid4
 
 from .google_personal import InputError, pages
+from .service_guard import WriteOutcomeUnknown
 
 _LIST = (
     "calendar.calendarlist.readonly",
@@ -74,7 +75,9 @@ def _solo(event, account):
     return (
         mine(event.get("organizer", {}))
         and not event.get("attendeesOmitted")
-        and all(mine(person) for person in event.get("attendees", []))
+        and not event.get("attendees")
+        and "recurrence" not in event
+        and "recurringEventId" not in event
         and event.get("status") != "cancelled"
         and event.get("eventType", "default") == "default"
     )
@@ -175,7 +178,7 @@ def run(api, args, result, guard):
             raise InputError("Event changed. Read event again.")
         if not _solo(current, account):
             raise InputError(
-                "Only personal events organized by this account are supported."
+                "Only non-recurring events organized by this account with no attendees are supported."
             )
     if "start" in body or "end" in body:
         merged = {**current, **body}
@@ -202,12 +205,25 @@ def run(api, args, result, guard):
             return {"event": saved}
         return None
 
-    return guard.run_write(
-        name,
-        account=account,
-        apply=args.apply,
-        details={"event_id": event_id},
-        preview=lambda: {"preview": body},
-        write=write,
-        readback=readback,
-    )
+    try:
+        return guard.run_write(
+            name,
+            account=account,
+            apply=args.apply,
+            details={"event_id": event_id},
+            preview=lambda: {"preview": body},
+            write=write,
+            readback=readback,
+        )
+    except WriteOutcomeUnknown as exc:
+        from googleapiclient.errors import HttpError
+
+        if (
+            not creating
+            and isinstance(exc.original, HttpError)
+            and exc.original.resp.status == 412
+        ):
+            raise InputError(
+                "If-Match failed (412). No update applied. Read event again."
+            ) from None
+        raise
