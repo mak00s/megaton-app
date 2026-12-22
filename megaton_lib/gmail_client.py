@@ -10,7 +10,7 @@ import os
 import re
 import tempfile
 import warnings
-from copy import copy, deepcopy
+from copy import deepcopy
 from dataclasses import dataclass
 from email import policy
 from email.headerregistry import HeaderRegistry
@@ -27,7 +27,9 @@ from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
-from googleapiclient.http import HttpRequest
+
+from .google_write import UnsupportedTransportError, execute_once
+from .service_guard import AccountMismatchError, ServiceGuard
 
 SCOPES_DETECT = ["https://www.googleapis.com/auth/gmail.readonly"]
 SCOPES_DRAFT = ["https://www.googleapis.com/auth/gmail.compose"]
@@ -881,46 +883,10 @@ _CREATE_UNKNOWN = "作成結果が不明です。作成された可能性があ�
 
 
 def _execute_write(request):
-    """Keep OAuth preflight and transport settings, never replay a Gmail write."""
-    if not isinstance(request, HttpRequest):
-        return request.execute(num_retries=0)
-
-    import httplib2
-    from google_auth_httplib2 import AuthorizedHttp
-
-    auth = request.http
-    if not isinstance(auth, AuthorizedHttp) or not isinstance(auth.http, httplib2.Http):
-        raise GmailValidationError("Unsupported Gmail write transport")
-    # Do not change process-wide RETRIES or share a connection with reads.
-    http = copy(auth.http)
-    http.connections = {}
-    http.follow_redirects = False
-    authorized = copy(auth)
-    authorized.http = http
-    authorized._max_refresh_attempts = 0
-    attempted = False
-
-    def send_once(conn, request_uri, method, body, headers):
-        nonlocal attempted
-        if attempted:
-            raise RuntimeError("Gmail write replay blocked")
-        attempted = True
-        # httplib2._conn_request retries BadStatusLine even with RETRIES=1.
-        headers["accept-encoding"] = "identity"
-        if conn.sock is None:
-            conn.connect()
-        conn.request(method, request_uri, body, headers)
-        response = conn.getresponse()
-        content = response.read()
-        return httplib2.Response(response), content
-
-    http._conn_request = send_once
     try:
-        return request.execute(http=authorized, num_retries=0)
-    finally:
-        # Http.close() would also clear the original's shared credential stores.
-        for conn in http.connections.values():
-            conn.close()
+        return execute_once(request)
+    except UnsupportedTransportError as exc:
+        raise GmailValidationError("Unsupported Gmail write transport") from exc
 
 
 class GmailClient:
@@ -935,9 +901,10 @@ class GmailClient:
         if len(expected) != 1:
             raise GmailValidationError("Exactly one expected Gmail account is required")
         actual = self._service.users().getProfile(userId="me").execute()["emailAddress"]
-        if actual.casefold() != expected[0].casefold():
-            raise GmailValidationError("Gmail OAuth account does not match expected_email")
-        return actual
+        try:
+            return ServiceGuard.check_account(expected[0], actual)
+        except AccountMismatchError as exc:
+            raise GmailValidationError("Gmail OAuth account does not match expected_email") from exc
 
     def list_labels(self):
         response = self._service.users().labels().list(userId="me").execute()
