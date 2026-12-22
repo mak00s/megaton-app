@@ -185,7 +185,9 @@ The separate update and label commands require a fingerprint, a matching expecte
 account and a confirmed private project. They cover title, description, priority,
 due date and labels only. Other updates, deletion,
 project administration, inbox monitoring and connector/browser fallback are out
-of scope. Personal API tokens are explicitly configured, never discovered.
+of scope. Callers explicitly select a personal API token or a private
+rotating OAuth file. Only the separate interactive authorization command
+starts consent. Task commands never discover credentials.
 
 Google Docs supports a narrow contract for caller-selected reports,
 proposals and meeting records: structured retrieval, a reviewed single text edit
@@ -231,7 +233,7 @@ so a new module must be placed in a tier when it is added.
 | Tier | Modules |
 | --- | --- |
 | 1 | `megaton_client`, `query_runner`, `query_normalization`, `params_validator`, `result_inspector`, `batch_runner`, `job_manager`, `site_aliases`, `credentials`, `audit/`, `validation/`, `report_run`, `report_run_summary`, `report_validation`, `report_work_log`, `run_journal`, `page_ledger`, `sheets`, `gspread_lowlevel`, `ga4_helpers`, `gsc_utils`, `bigquery_utils`, `traffic`, `table_utils`, `dates` and its shims (`date_utils`, `date_template`, `periods`), `csv_validation`, `notebook`, `analysis`, `gtm_client`, `gtm_review`, `target_audience`, `cli_help`, `params_diff`, `docs_sites` |
-| 2 | `service_guard`, `audit_log`, `google_write`, `google_personal`, `calendar_client`, `calendar_events`, `drive_client`, `drive_files`, `playwright_browser`, `browser_workflow`, `box_api`, `box_ui`, `gmail_client`, `gmail_audit`, `gmail_draft`, `report_gmail_draft`, `todoist_client`, `todoist_tasks`, `todoist_completion`, `docs_client`, `docs_edit`, `docs_mutate`, `docs_mutations`, `docs_mutation_io`, `docs_assets`, `google_workspace` |
+| 2 | `service_guard`, `audit_log`, `google_write`, `google_personal`, `calendar_client`, `calendar_events`, `drive_client`, `drive_files`, `playwright_browser`, `browser_workflow`, `box_api`, `box_ui`, `gmail_client`, `gmail_audit`, `gmail_draft`, `report_gmail_draft`, `todoist_client`, `todoist_oauth`, `todoist_auth`, `todoist_tasks`, `todoist_completion`, `docs_client`, `docs_edit`, `docs_mutate`, `docs_mutations`, `docs_mutation_io`, `docs_assets`, `google_workspace` |
 | Existing utilities | the modules listed above |
 
 ### Out of Scope

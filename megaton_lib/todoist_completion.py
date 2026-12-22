@@ -23,6 +23,7 @@ from .todoist_client import (
     API_BASE,
     RECEIPT_ACTIONS,
     SCHEMA_VERSION,
+    TodoistAuthError,
     TodoistClient,
     TodoistError,
     task_fingerprint,
@@ -55,20 +56,24 @@ def _task_from_payload(payload: dict[str, Any]) -> TodoistTask:
     )
 
 
-def _client(token: str, api_base: str, timeout: float) -> TodoistClient:
+def _client(token: str | None, api_base: str, timeout: float) -> TodoistClient:
     if api_base.rstrip("/") != API_BASE:
         raise TodoistError("Custom Todoist API endpoints are not supported.")
-    return TodoistClient(token, timeout=timeout,
-                         expected_user_id=os.environ.get("TODOIST_EXPECTED_USER_ID") or None)
+    options = dict(timeout=timeout, expected_user_id=os.environ.get("TODOIST_EXPECTED_USER_ID") or None)
+    if token is None:
+        return TodoistClient.from_env(**options)
+    if "TODOIST_TOKEN_FILE" in os.environ:
+        raise TodoistAuthError("Choose either token or TODOIST_TOKEN_FILE.")
+    return TodoistClient(token, **options)
 
 
-def list_active_tasks(*, token: str, api_base: str = API_BASE,
+def list_active_tasks(*, token: str | None = None, api_base: str = API_BASE,
                       project_id: str | None = None, timeout: float = 15.0) -> list[TodoistTask]:
     client = _client(token, api_base, timeout)
     return [_task_from_payload(task) for task in client.list_tasks(project_id=project_id)]
 
 
-def list_completed_tasks(*, token: str, since: datetime, until: datetime,
+def list_completed_tasks(*, token: str | None = None, since: datetime, until: datetime,
                          api_base: str = API_BASE, project_id: str | None = None,
                          timeout: float = 15.0) -> list[TodoistTask]:
     """Completed-task history (read-only), used as positive completion evidence."""
@@ -77,7 +82,7 @@ def list_completed_tasks(*, token: str, since: datetime, until: datetime,
             client.list_completed_tasks(since=since, until=until, project_id=project_id)]
 
 
-def completion_receipt_path(*, token: str, scope: dict,
+def completion_receipt_path(*, token: str | None = None, scope: dict,
                             receipt_dir: str | Path,
                             api_base: str = API_BASE, timeout: float = 15.0) -> Path:
     """Bind a business operation/period to one account, before looking up tasks."""
@@ -171,6 +176,8 @@ def _metadata_verified(prior: dict, siblings: list[Path], client: TodoistClient)
             if (finished.tzinfo is not None and started.tzinfo is not None
                     and finished <= started and client.verify_receipt(sibling).get('verified')):
                 return True
+        except TodoistAuthError:
+            raise
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             continue
     return False
@@ -230,7 +237,7 @@ def _task_lock(path: Path, task_id: str):
         os.close(fd)
 
 
-def verify_completion(*, token: str, receipt_path: str | Path,
+def verify_completion(*, token: str | None = None, receipt_path: str | Path,
                       context: dict | None = None,
                       api_base: str = API_BASE, timeout: float = 15.0) -> TodoistTask | None:
     """Resume only by GET verification; absence of a task is never success."""
@@ -252,7 +259,7 @@ def verify_completion(*, token: str, receipt_path: str | Path,
     return _task_from_payload(receipt["before"])
 
 
-def close_task(*, token: str, task_id: str, receipt_path: str | Path,
+def close_task(*, token: str | None = None, task_id: str, receipt_path: str | Path,
                expected_fingerprint: str | None = None, apply: bool = False,
                expected_occurrence: str | None = None,
                context: dict | None = None,

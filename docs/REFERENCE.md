@@ -1322,9 +1322,32 @@ results expose `.completeness`. AA and BigQuery keep their existing semantics.
 
 ### Todoist Task Handoffs (`megaton_lib.todoist_client`)
 
-Personal API token only: `TodoistClient(token, timeout=15, expected_user_id=None)`
-or `TodoistClient.from_env(...)` reading exactly `TODOIST_TOKEN`. No token
-discovery, OAuth consent, connector/browser fallback or new dependencies.
+`TodoistClient(token, timeout=15, expected_user_id=None)` accepts a personal
+token. `TodoistClient.from_env(...)` and `todoist_tasks` accept exactly one of
+`TODOIST_TOKEN` and `TODOIST_TOKEN_FILE`. The `todoist_completion` functions
+also use this selection when `token=` is omitted. An explicit string token
+conflicts with a file setting in those functions.
+
+`TodoistClient.from_token_file(path, refresh_margin=timedelta(minutes=5), clock=None, ...)`
+reads an owner-only OAuth file (mode `0600`) in an owner-only directory
+(mode `0700`). The optional clock returns an aware UTC datetime.
+The client checks expiry under an exclusive lock before each read and
+before the write audit entry and Receipt claim. A task POST uses that
+prepared access token without refreshing again.
+Only GET on HTTP 401 with error code 477 can retry once after refresh.
+Task writes, code exchanges and refresh POSTs never retry. OAuth POSTs
+use a dedicated session independent of the caller's API session.
+`TodoistAuthError` derives from `TodoistError`.
+
+Use [Todoist OAuth initialization and recovery](todoist.md#oauth-file).
+`todoist_auth init` prints the authorization URL to stderr and a JSON
+summary to stdout after verification. `status --token-file PATH` is offline
+and reports `expires_at`, `has_refresh_token`, `refresh_started` and `scope`.
+The private JSON uses `schema_version="todoist-oauth/v1"`, `access_token`,
+optional `refresh_token`, `expires_at` (ISO UTC), `client_id`, `client_secret`
+and `scope`. A retained `refresh_started_at` blocks further rotation even when
+the old refresh token is present. Do not edit or copy this file.
+
 `account()` returns only the user ID (the raw user API response can contain a
 token and is never exposed). The optional `expected_user_id` rejects a different
 account before task access. IDs are opaque strings, never converted to integers.
