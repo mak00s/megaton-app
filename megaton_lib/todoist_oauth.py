@@ -10,7 +10,7 @@ import stat
 
 import requests
 
-from .todoist_client import TodoistAuthError, TodoistClient, _save, _timestamp
+from .todoist_client import TodoistAuthError, TodoistClient, TodoistRefreshNotSent, _save, _timestamp
 
 TOKEN_URL = "https://api.todoist.com/oauth/access_token"
 VERSION = "todoist-oauth/v1"
@@ -44,13 +44,42 @@ def _nonempty(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+def _connection_not_established(exc):
+    if type(exc) is getattr(requests.exceptions, "ConnectTimeout", None):
+        return True
+    # SSL and proxy errors also inherit ConnectionError. Only unwrap known
+    # adapter shapes, never arbitrary nested causes or exception messages.
+    if type(exc) is not getattr(requests.exceptions, "ConnectionError", None):
+        return False
+    try:
+        from urllib3.exceptions import MaxRetryError, NewConnectionError
+    except ImportError:
+        return False
+    reason = exc.__cause__
+    if reason is None and exc.args and isinstance(exc.args[0], MaxRetryError):
+        reason = exc.args[0]
+    if isinstance(reason, MaxRetryError):
+        reason = getattr(reason, "reason", None)
+    return isinstance(reason, NewConnectionError)
+
+
 def _exchange(timeout, form, now):
     """Submit a code or a rotating credential once. Never report response text."""
     try:
         # A fresh requests session has zero retries and no caller-installed adapters.
         with requests.Session() as session:
-            response = session.request("POST", TOKEN_URL, data=form, timeout=timeout, allow_redirects=False)
+            try:
+                response = session.request("POST", TOKEN_URL, data=form, timeout=timeout, allow_redirects=False)
+            except requests.RequestException as exc:
+                if form.get("grant_type") == "refresh_token" and _connection_not_established(exc):
+                    raise TodoistRefreshNotSent(
+                        "Temporary connection failure. No refresh request was sent. "
+                        "Try again later. No reauthorization required."
+                    ) from None
+                raise
             data = response.json()
+    except TodoistRefreshNotSent:
+        raise
     except (requests.RequestException, ValueError):
         raise TodoistAuthError(f"Todoist OAuth exchange failed. {REAUTHORIZE}") from None
     if not isinstance(data, dict) or response.status_code != 200 or "error" in data:
@@ -126,6 +155,22 @@ class TokenFile:
                         has_refresh_token=bool(record.get("refresh_token")),
                         refresh_started="refresh_started_at" in record)
 
+    def _clear_unsent_marker(self, marked):
+        """Roll back under the same lock, only after a proven pre-send failure."""
+        restored = marked.copy()
+        del restored["refresh_started_at"]
+        try:
+            _save(self.path, restored)
+        except OSError:
+            # Directory fsync can fail after replace. Restore the marked copy
+            # if the unmarked file was published, and never advertise a safe retry.
+            try:
+                if "refresh_started_at" not in self._read():
+                    _save(self.path, marked)
+            except (OSError, TodoistAuthError):
+                pass
+            raise TodoistAuthError(f"Could not clear the refresh marker safely. {REAUTHORIZE}") from None
+
     def access(self, timeout, *, rejected=None):
         with self._locked():
             record = self._read()
@@ -149,7 +194,11 @@ class TokenFile:
             _save(self.path, record)
             form = {k: record[k] for k in ("client_id", "client_secret", "refresh_token")}
             form["grant_type"] = "refresh_token"
-            access, refresh, expiry, scope = _exchange(timeout, form, now)
+            try:
+                access, refresh, expiry, scope = _exchange(timeout, form, now)
+            except TodoistRefreshNotSent:
+                self._clear_unsent_marker(record)
+                raise
             record.update(access_token=access, expires_at=expiry)
             if _nonempty(scope):
                 record["scope"] = scope

@@ -1338,6 +1338,14 @@ Only GET on HTTP 401 with error code 477 can retry once after refresh.
 Task writes, code exchanges and refresh POSTs never retry. OAuth POSTs
 use a dedicated session independent of the caller's API session.
 `TodoistAuthError` derives from `TodoistError`.
+`TodoistRefreshNotSent` derives from `TodoistAuthError`. It indicates a
+refresh POST failed before transmission and the start marker was cleared.
+Only `requests.exceptions.ConnectTimeout` and a plain `ConnectionError`
+caused by urllib3 `NewConnectionError` (including `NameResolutionError`)
+qualify. A later invocation may refresh with the original token. Unknown
+causes, SSL and proxy errors, read timeouts and failed marker cleanup
+require [refresh recovery](todoist.md#refresh-recovery). This exception
+does not apply to the initial authorization code exchange.
 
 Use [Todoist OAuth initialization and recovery](todoist.md#oauth-file).
 `todoist_auth init` prints the authorization URL to stderr and a JSON

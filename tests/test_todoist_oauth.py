@@ -3,6 +3,7 @@ from contextlib import AbstractContextManager
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import socket
 import stat
 from threading import Barrier
 import traceback
@@ -11,10 +12,13 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import requests
+from urllib3 import exceptions as transport
 
 from megaton_lib import todoist_auth as auth, todoist_completion, todoist_oauth as oauth, todoist_tasks
 from megaton_lib.audit_log import audit_path
-from megaton_lib.todoist_client import API_BASE, TodoistAuthError, TodoistClient, TodoistHTTPError
+from megaton_lib.todoist_client import (
+    API_BASE, TodoistAuthError, TodoistClient, TodoistHTTPError, TodoistRefreshNotSent,
+)
 from test_todoist_guard import FakeAPI, WRITES, prepare
 
 
@@ -259,6 +263,107 @@ def test_expiry_between_preflight_and_write(path, http, tmp_path):
     assert http.calls[-1][2]["headers"]["Authorization"] == "Bearer new-access"
 
 
+@pytest.mark.parametrize("failure", ["connect_timeout", "refused", "dns", "explicit_cause"])
+def test_refresh_not_sent_preserves_grant_for_next_run(path, http, failure):
+    store(path, seconds=-1)
+    original = read(path)
+    reason = transport.NewConnectionError(None, "sample-secret")
+    if failure == "connect_timeout":
+        http.exchange = requests.exceptions.ConnectTimeout("old-refresh")
+    elif failure == "explicit_cause":
+        http.exchange = requests.ConnectionError("sample-secret")
+        http.exchange.__cause__ = reason
+    else:
+        if failure == "dns":
+            reason = transport.NameResolutionError("example.com", None, socket.gaierror("old-refresh"))
+        http.exchange = requests.ConnectionError(transport.MaxRetryError(None, "/oauth", reason))
+
+    with pytest.raises(TodoistRefreshNotSent, match="No reauthorization required") as exc:
+        TodoistClient.from_token_file(path).account()
+    clean("".join(traceback.format_exception(exc.value)))
+    assert http.methods == ["POST"]
+    assert read(path) == original and stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    http.exchange = response(REPLY)
+    assert TodoistClient.from_token_file(path).account() == {"id": "owner"}
+    assert http.methods == ["POST", "POST", "GET"]
+    assert http.calls[1][2]["data"]["refresh_token"] == original["refresh_token"]
+    assert read(path)["refresh_token"] == "new-refresh"
+
+
+def test_unrelated_connection_error_context_keeps_marker(path, http):
+    store(path, seconds=-1)
+
+    def unrelated_failure():
+        try:
+            raise transport.NewConnectionError(None, "old-refresh")
+        except transport.NewConnectionError:
+            raise requests.ConnectionError("sample-secret")
+
+    http.before_exchange = unrelated_failure
+    with pytest.raises(TodoistAuthError, match="Reauthorization may be required") as exc:
+        TodoistClient.from_token_file(path).account()
+    assert not isinstance(exc.value, TodoistRefreshNotSent)
+    assert "refresh_started_at" in read(path) and http.methods == ["POST"]
+    clean("".join(traceback.format_exception(exc.value)))
+
+
+def test_unavailable_transport_type_keeps_marker(path, http, monkeypatch):
+    store(path, seconds=-1)
+    http.exchange = requests.ConnectionError(transport.NewConnectionError(None, "sample-secret"))
+    monkeypatch.delattr(transport, "NewConnectionError")
+    with pytest.raises(TodoistAuthError, match="Reauthorization may be required"):
+        TodoistClient.from_token_file(path).account()
+    assert "refresh_started_at" in read(path) and http.methods == ["POST"]
+
+
+@pytest.mark.parametrize("stage", ["replace", "directory_fsync"])
+def test_failed_marker_cleanup_blocks_refresh(path, http, monkeypatch, stage):
+    store(path, seconds=-1)
+    http.exchange = requests.exceptions.ConnectTimeout("sample-secret")
+    fsync = os.fsync
+
+    def fail_directory(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("sample-secret")
+        fsync(fd)
+
+    def fail_replace(*args):
+        raise OSError("sample-secret")
+
+    def after_marking():
+        assert "refresh_started_at" in read(path)
+        if stage == "replace":
+            monkeypatch.setattr(os, "replace", fail_replace)
+        else:
+            monkeypatch.setattr(os, "fsync", fail_directory)
+
+    http.before_exchange = after_marking
+    with pytest.raises(TodoistAuthError, match="Reauthorization may be required") as exc:
+        TodoistClient.from_token_file(path).account()
+    assert not isinstance(exc.value, TodoistRefreshNotSent)
+    clean("".join(traceback.format_exception(exc.value)))
+    assert "refresh_started_at" in read(path)
+    with pytest.raises(TodoistAuthError, match="Unresolved"):
+        TodoistClient.from_token_file(path).account()
+    assert http.methods == ["POST"]
+
+
+@pytest.mark.parametrize("stage", ["expired_get", "before_write"])
+def test_not_sent_leaves_task_unclaimed(path, http, tmp_path, stage):
+    if stage == "expired_get":
+        http.gets = [response({"error_code": 477}, 401)]
+    times = iter([NOW, NOW + timedelta(minutes=59)])
+    client = TodoistClient.from_token_file(path, clock=lambda: next(times))
+    http.exchange = requests.exceptions.ConnectTimeout("old-refresh")
+    receipt = tmp_path / "attempt.json"
+    with pytest.raises(TodoistRefreshNotSent, match="No reauthorization required"):
+        client.create_task(content="Example", apply=True, receipt_path=receipt)
+    assert [(m, url) for m, url, _ in http.calls] == [("GET", API_BASE + "/user"), ("POST", oauth.TOKEN_URL)]
+    assert "refresh_started_at" not in read(path)
+    assert not receipt.exists() and not audit_path("todoist").exists()
+
+
 @pytest.mark.parametrize("operation", WRITES)
 def test_failed_pre_write_refresh_leaves_attempt_available(operation, path, http, tmp_path):
     api = FakeAPI()
@@ -290,6 +395,27 @@ def test_failed_pre_write_refresh_leaves_attempt_available(operation, path, http
     clean(receipt.read_text() + audit.read_text())
 
 
+def test_refresh_not_sent_after_write_directs_to_verify(path, http, tmp_path):
+    api = FakeAPI()
+    receipt = tmp_path / "attempt.json"
+    http.exchange = requests.exceptions.ConnectTimeout("sample-secret")
+    client = TodoistClient.from_token_file(
+        path, session=api, clock=lambda: NOW + timedelta(minutes=59) if api.posts else NOW)
+    with pytest.raises(TodoistRefreshNotSent) as exc:
+        client.create_task(content="Example", apply=True, receipt_path=receipt)
+    message = str(exc.value)
+    assert "acknowledged the task write" in message and "Do not repeat the write" in message
+    assert "verify later with the existing Receipt" in message and "No task POST" not in message
+    clean(message)
+    assert read(receipt)["write_status"] == "acknowledged"
+    result = json.loads(audit_path("todoist").read_text().splitlines()[-1])
+    assert result["write_status"] == "acknowledged" and not result["verified"]
+    assert len(api.posts) == 1 and http.methods == ["POST"]
+    http.exchange = response(REPLY)
+    assert client.verify_receipt(receipt)["verified"]
+    assert len(api.posts) == 1
+
+
 def test_task_timeout_after_refresh_preserves_unknown_receipt(path, http, tmp_path):
     receipt = tmp_path / "attempt.json"
     api = FakeAPI()
@@ -311,6 +437,11 @@ def test_task_timeout_after_refresh_preserves_unknown_receipt(path, http, tmp_pa
     response(ValueError("new-access")),
     response(dict(REPLY, refresh_token="old-refresh")),
     requests.Timeout("old-refresh"), requests.ConnectionError("sample-secret"),
+    requests.exceptions.ReadTimeout("old-refresh"),
+    requests.ConnectionError(transport.ProtocolError("sample-secret")),
+    requests.exceptions.SSLError(transport.NewConnectionError(None, "sample-secret")),
+    requests.exceptions.ProxyError(transport.NewConnectionError(None, "sample-secret")),
+    response(requests.exceptions.ConnectTimeout("sample-secret")),
 ])
 def test_failed_rotation_stops_and_redacts(path, http, failure):
     store(path, seconds=-1)
@@ -503,6 +634,16 @@ def test_exchange_error_redacted(init, http, capsys):
     assert invoke() == 1 and not target.exists()
     out, err = capsys.readouterr()
     clean(out + err)
+    assert http.methods == ["POST"]
+
+
+def test_init_connect_timeout_does_not_offer_refresh_recovery(init, http, capsys):
+    target, invoke = init
+    http.exchange = requests.exceptions.ConnectTimeout("sample-secret")
+    assert invoke() == 1 and not target.exists()
+    out, err = capsys.readouterr()
+    clean(out + err)
+    assert "Reauthorization may be required" in err
     assert http.methods == ["POST"]
 
 

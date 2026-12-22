@@ -4,6 +4,10 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Todoist OAuth refresh now preserves the existing grant after a confirmed
+  connection failure before transmission. Run again later without renewed
+  consent when the error confirms no refresh request was sent.
+
 - Todoist now supports a private rotating OAuth file via `TODOIST_TOKEN_FILE`.
   Use `todoist_auth init` for authorization and `status` for offline checks.
   Interrupted refreshes block token reuse. Existing personal tokens still work.
