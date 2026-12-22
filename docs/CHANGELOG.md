@@ -4,6 +4,10 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Add Todoist project and completion listings, reviewed private task edits
+  and label changes. Audit write attempts and verification results alongside
+  the existing private Receipts.
+
 - Share operation checks, private audit logging and one-shot Google API
   writes across service adapters. Gmail audit records now include `service`.
   Set `MEGATON_AUDIT_DIR` to choose a shared audit directory.

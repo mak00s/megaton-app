@@ -13,6 +13,21 @@ from uuid import uuid4
 
 import requests
 
+from .audit_log import write_audit
+from .service_guard import (
+    NO_READBACK, AccountMismatchError, Operation, ServiceGuard, WriteOutcomeUnknown,
+)
+
+OPERATIONS = (
+    *(Operation(name, "read") for name in ("list", "get", "verify", "projects", "completed")),
+    Operation("create", "write", ("create",)),
+    *(Operation(name, "write", ("update",))
+      for name in ("complete", "rename", "restore-occurrence", "update")),
+    Operation("label", "write", ("label",)),
+)
+GUARD = ServiceGuard("todoist", OPERATIONS)
+RECEIPT_ACTIONS = frozenset(op.name.replace("-", "_") for op in OPERATIONS if op.kind == "write")
+
 API_BASE = "https://api.todoist.com/api/v1"
 SCHEMA_VERSION = "todoist-task/v1"
 # The completed-history endpoint accepts ranges of up to three months.
@@ -99,7 +114,7 @@ def _load_receipt(path: Path) -> dict:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
         if (value["schema_version"] != SCHEMA_VERSION
-                or value["action"] not in {"create", "complete", "restore_occurrence", "rename"}
+                or value["action"] not in RECEIPT_ACTIONS
                 or not isinstance(value["intent_digest"], str)
                 or not isinstance(value["account_id"], str)
                 or not isinstance(value["request_id"], str)
@@ -114,7 +129,7 @@ def _load_receipt(path: Path) -> dict:
             _id(value["task_id"])
         if value["write_status"] == "acknowledged":
             TodoistClient._validate_task(value["expected"], value["task_id"])
-        if value["action"] == "complete" and value["task_id"] != value["payload"].get("task_id"):
+        if value["action"] in {"complete", "update", "label"} and value["task_id"] != value["payload"].get("task_id"):
             raise ValueError
         if value["action"] == "complete":
             window = value["completion_window"]
@@ -179,9 +194,35 @@ class TodoistClient:
         if not isinstance(user, dict) or not isinstance(user.get("id"), (str, int)):
             raise TodoistError("Todoist account identity is missing.")
         account_id = _id(str(user["id"]))
-        if self._expected_user_id is not None and account_id != self._expected_user_id:
-            raise TodoistError("Todoist account does not match expected_user_id.")
+        if self._expected_user_id is not None:
+            try:
+                GUARD.check_account(self._expected_user_id, account_id)
+            except AccountMismatchError:
+                raise TodoistError("Todoist account does not match expected_user_id.") from None
+            # Opaque Todoist IDs also require exact case.
+            if account_id != self._expected_user_id:
+                raise TodoistError("Todoist account does not match expected_user_id.")
         return {"id": account_id}
+
+    @staticmethod
+    def _shared(project):
+        flags = [project[k] for k in ("is_shared", "shared") if k in project]
+        if not flags or any(type(flag) is not bool or flag != flags[0] for flag in flags):
+            raise TodoistError("Cannot confirm Todoist project sharing state.")
+        return flags[0]
+
+    def list_projects(self) -> list[dict]:
+        self.account()
+        projects = []
+        for project in self._pages("/projects", "results", {}):
+            if not isinstance(project, dict) or not isinstance(project.get("name"), str):
+                raise TodoistError("Invalid Todoist project.")
+            inbox = project.get("is_inbox_project", project.get("inbox_project"))
+            if not isinstance(inbox, bool):
+                raise TodoistError("Missing Todoist project inbox state.")
+            projects.append({"id": _id(project.get("id")), "name": project["name"],
+                             "is_shared": self._shared(project), "is_inbox_project": inbox})
+        return projects
 
     def list_tasks(self, *, label: str | None = None, project_id: str | None = None) -> list[dict]:
         self.account()
@@ -221,17 +262,22 @@ class TodoistClient:
         return tasks
 
     def _list_tasks(self, path: str, key: str, params: dict) -> list[dict]:
-        tasks, seen = [], set()
+        tasks = []
+        for task in self._pages(path, key, params):
+            self._validate_task(task)
+            tasks.append(task)
+        return tasks
+
+    def _pages(self, path, key, params):
+        seen = set()
         while True:
             response = self._request("GET", path, params=params.copy())
             if not isinstance(response, dict) or not isinstance(response.get(key), list):
                 raise TodoistError("Invalid Todoist task listing.")
-            for task in response[key]:
-                self._validate_task(task)
-                tasks.append(task)
+            yield from response[key]
             cursor = response.get("next_cursor")
             if not cursor:
-                return tasks
+                return
             if not isinstance(cursor, str) or cursor in seen:
                 raise TodoistError("Invalid/repeated Todoist cursor; incomplete listing.")
             seen.add(cursor)
@@ -318,7 +364,40 @@ class TodoistClient:
                            'expected_fingerprint': expected_fingerprint},
                            apply=apply, receipt_path=receipt_path)
 
+    def update_task(self, task_id: str, *, expected_fingerprint: str, content=None,
+                    description=None, priority=None, due_string=None, apply=False, receipt_path=None) -> dict:
+        fields = dict(content=content, description=description, priority=priority, due_string=due_string)
+        changes = {key: value for key, value in fields.items() if value is not None}
+        if not expected_fingerprint or not changes:
+            raise TodoistError("Update requires a reviewed fingerprint and at least one field.")
+        for key in ("content", "description", "due_string"):
+            if key in changes and (not isinstance(changes[key], str)
+                                   or (key != "description" and not changes[key].strip())):
+                raise TodoistError("Invalid task text or due string.")
+        if priority is not None and (type(priority) is not int or priority not in (1, 2, 3, 4)):
+            raise TodoistError("priority must be a native API integer from 1 to 4.")
+        return self._write("update", dict(task_id=_id(task_id), expected_fingerprint=expected_fingerprint,
+                                          **changes), apply=apply, receipt_path=receipt_path)
+
+    def set_labels(self, task_id: str, *, expected_fingerprint: str, add=(), remove=(),
+                   apply=False, receipt_path=None) -> dict:
+        if isinstance(add, str) or isinstance(remove, str):
+            raise TodoistError("Pass collections of label names.")
+        add, remove = list(add), list(remove)
+        if (not expected_fingerprint or not (add or remove)
+                or any(not isinstance(name, str) or not name.strip() for name in add + remove)
+                or set(add).intersection(remove)):
+            raise TodoistError("Label requires a reviewed fingerprint and distinct label changes.")
+        return self._write("label", dict(task_id=_id(task_id), expected_fingerprint=expected_fingerprint,
+                                         add=add, remove=remove), apply=apply, receipt_path=receipt_path)
+
     def _write(self, action, payload, *, apply, receipt_path):
+        operation = action.replace("_", "-")
+        if not GUARD.is_write(operation):
+            raise TodoistError("Expected a Todoist write operation.")
+        strict = action in {"update", "label"}
+        if strict and apply and not self._expected_user_id:
+            raise TodoistError("Applying update or label requires expected_user_id.")
         account_id = self.account()["id"]
         intent = _digest({"account_id": account_id, "action": action, "payload": payload})
         path = Path(receipt_path).expanduser() if receipt_path is not None else None
@@ -328,19 +407,17 @@ class TodoistClient:
                 raise TodoistError("Receipt belongs to a different operation; inspect it, do not overwrite.")
             return self.verify_receipt(path)
         before = None
-        if action in {"complete", "restore_occurrence", "rename"}:
+        if action != "create":
             before = self.get_task(payload["task_id"])
             if before["checked"]:
                 raise TodoistError("Task is already completed; verify its existing receipt instead. No write attempted.")
             _id(before.get("project_id"))
-            if action == 'rename':
-                pass
-            elif action == 'restore_occurrence':
+            if action == 'restore_occurrence':
                 due = before.get('due') or {}
                 if (not due.get('is_recurring') or due.get('date') != payload['expected_due']
                         or due.get('timezone') is not None):
                     raise TodoistError('Restore requires the exact reviewed date-only recurring task.')
-            elif (before.get("due") or {}).get("is_recurring"):
+            elif action == "complete" and (before.get("due") or {}).get("is_recurring"):
                 due = before["due"]
                 occurrence = payload.get("expected_occurrence")
                 count = before.get("completed_count")
@@ -362,6 +439,10 @@ class TodoistClient:
                 for task in self.list_tasks(project_id=before.get("project_id"))
             ):
                 raise TodoistError("Task has active subtasks; complete them explicitly before the parent.")
+        if action == "label":
+            labels = before.get("labels")
+            if not isinstance(labels, list) or any(not isinstance(name, str) for name in labels):
+                raise TodoistError("Cannot confirm existing task labels.")
         receipt = {"schema_version": SCHEMA_VERSION, "action": action, "account_id": account_id,
                    "intent_digest": intent, "request_id": str(uuid4()), "payload": payload,
                    "before": before, "write_status": "not_attempted", "task_id": payload.get("task_id"),
@@ -373,22 +454,64 @@ class TodoistClient:
                 "until": (started + timedelta(minutes=5)).isoformat(),
                 "project_id": before["project_id"],
             }
-        if not apply:
+
+        def preview():
             return {**self._result(receipt), "preview": payload,
                     "expected_fingerprint": task_fingerprint(before) if before else None,
                     "next_step": "Review preview; use apply=True and a durable private receipt_path to write."}
-        if path is None:
+
+        if apply and path is None:
             raise TodoistError("apply requires a durable receipt_path; never delete an unknown receipt to retry.")
-        # Claim before POST. A crash or ambiguous response leaves a durable stop marker.
-        receipt["write_status"] = "unknown"
-        receipt["write_started_at"] = datetime.now(timezone.utc).isoformat()
-        _save(path, receipt, exclusive=True)
+        if apply and strict:
+            project = self._request("GET", f"/projects/{before['project_id']}")
+            if (not isinstance(project, dict) or project.get("id") != before["project_id"]
+                    or self._shared(project)):
+                raise TodoistError("Update and label require a confirmed private project.")
+
+        def details(verified=False):
+            project = before or receipt["expected"] or payload
+            return dict(action=action, request_id=receipt["request_id"], task_id=receipt["task_id"],
+                        project_id=project.get("project_id"), write_status=receipt["write_status"],
+                        verified=verified)
+
+        def write():
+            # Audit first so an unavailable log cannot strand an unattempted Receipt.
+            receipt["write_status"] = "unknown"
+            receipt["write_started_at"] = datetime.now(timezone.utc).isoformat()
+            _save(path, receipt, exclusive=True)
+            verified = False
+            try:
+                result = self._post_and_verify(path, receipt)
+                verified = result["verified"]
+                return result
+            finally:
+                write_audit("todoist", operation=operation, account=account_id, apply=True,
+                            phase="result", ok=verified, count=int(verified), details=details(verified))
+
         try:
-            if action == 'rename':
-                response = self._request('POST', f"/tasks/{payload['task_id']}",
-                    payload={'content': payload['content']}, request_id=receipt['request_id'])
-                self._validate_task(response, payload['task_id'])
-                receipt['expected'] = {**before, 'content': payload['content']}
+            result = GUARD.run_write(operation, account=account_id, apply=apply, preview=preview,
+                                     write=write, readback=NO_READBACK, details=details(), record_result=False)
+        except WriteOutcomeUnknown as exc:
+            # Transport outcomes are handled in _post_and_verify. Preserve local I/O errors.
+            raise exc.original from None
+        if not self._expected_user_id:
+            result["warnings"] = ["expected_user_id_not_set"]
+        return result
+
+    def _post_and_verify(self, path, receipt):
+        action, payload, before = receipt["action"], receipt["payload"], receipt["before"]
+        try:
+            if action in {"rename", "update", "label"}:
+                if action == "label":
+                    names = dict.fromkeys(before["labels"] + payload["add"])
+                    changes = {"labels": [name for name in names if name not in payload["remove"]]}
+                else:
+                    changes = {key: payload[key] for key in ("content", "description", "priority", "due_string")
+                               if key in payload}
+                response = self._request("POST", f"/tasks/{payload['task_id']}",
+                                         payload=changes, request_id=receipt["request_id"])
+                self._validate_task(response, payload["task_id"])
+                receipt["expected"] = {**before, **{k: v for k, v in changes.items() if k != "due_string"}}
             elif action == 'restore_occurrence':
                 expected = {**before, 'due': {**before['due'], 'date': payload['occurrence_date']}}
                 response = self._request('POST', '/sync', payload={'commands': [{
@@ -519,8 +642,20 @@ class TodoistClient:
             return self._result(receipt, mismatches=["readback_failed"])
         expected = receipt["expected"]
         keys = ("content", "description", "project_id", "parent_id", "labels", "priority", "due", "checked")
-        mismatches = [key for key in keys if observed.get(key) != expected.get(key)]
-        if (receipt['action'] in {'restore_occurrence', 'rename'}
+        mismatches = []
+        for key in keys:
+            value = observed.get(key)
+            if key == "due" and receipt["action"] == "update" and "due_string" in receipt["payload"]:
+                # Todoist interprets natural language, including explicit clearing.
+                if key not in observed or value == receipt["before"].get(key):
+                    mismatches.append(key)
+            elif key == "labels" and receipt["action"] == "label":
+                if (not isinstance(value, list) or not all(isinstance(x, str) for x in value)
+                        or sorted(value) != sorted(expected[key])):
+                    mismatches.append(key)
+            elif value != expected.get(key):
+                mismatches.append(key)
+        if (receipt['action'] in {'restore_occurrence', 'rename', 'update', 'label'}
                 and observed.get('completed_count') != expected.get('completed_count')):
             mismatches.append('completed_count')
         if receipt["action"] == "create":

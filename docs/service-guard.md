@@ -18,6 +18,10 @@ visible to others, or assigning work to another person. These actions can
 effectively send, publish or change permissions. Propose an allow-list change
 in a PR before adding any such operation.
 
+Todoist maps completion, rename, occurrence restoration and field edits to
+`update`, and label changes to `label`. Shared projects are outside scope.
+Only the new `update` and `label` commands enforce project privacy at runtime.
+
 ## Adding an adapter
 
 1. Declare each supported action with `Operation(name, kind, effects)` and

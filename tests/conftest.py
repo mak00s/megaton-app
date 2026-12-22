@@ -50,6 +50,11 @@ def pytest_collection_modifyitems(items):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_todoist_audit(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEGATON_TODOIST_AUDIT_LOG", str(tmp_path / "audit" / "todoist.jsonl"))
+
+
+@pytest.fixture(autouse=True)
 def _isolated_credential_store(tmp_path_factory, monkeypatch):
     """Never let tests read this machine's ~/.config/megaton store or print store tips."""
     monkeypatch.setenv("MEGATON_HOME", str(tmp_path_factory.mktemp("megaton-store")))

@@ -177,7 +177,9 @@ and fingerprint, and verifies next due plus completed_count progression. An expl
 approved occurrence-date restoration is allowed through the guarded restore operation;
 it preserves the rule and verifies the exact date without completing the task. Explicit
 fingerprint-guarded task renaming may change the title only and verifies schedule preservation.
-General updates, deletion,
+The separate update and label commands require a fingerprint, a matching expected
+account and a confirmed private project. They cover title, description, priority,
+due date and labels only. Other updates, deletion,
 project administration, inbox monitoring and connector/browser fallback are out
 of scope. Personal API tokens are explicitly configured, never discovered.
 
