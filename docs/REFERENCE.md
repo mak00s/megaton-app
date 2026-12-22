@@ -594,6 +594,13 @@ that perform their own verification. Both `WriteOutcomeUnknown` and
 `ReadbackFailed` expose the exception type without displaying the private
 `original` exception in ordinary tracebacks.
 
+### Personal Calendar and Drive
+
+- [Calendar](calendar.md) — `python -m megaton_lib.calendar_events` で予定と空き時間を取得し、本人だけの予定を作成・更新する。
+- [Drive](drive.md) — `python -m megaton_lib.drive_files` で検索・取得・権限の閲覧と非共有ファイルの作成・更新を行う。
+
+どちらも `--account` で本人を照合し、書き込みは下見が既定。`--apply` で一度だけ実行し、読み戻して確認する。
+
 ### Gmail Draft Helpers
 
 `megaton_lib.gmail_client` は Gmail API の薄い共通 wrapper。

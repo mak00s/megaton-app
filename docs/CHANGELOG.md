@@ -4,6 +4,9 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Add [Calendar](calendar.md) and [Drive](drive.md) reads and guarded personal
+  writes with previews, one-shot apply and readback verification.
+
 - Share operation checks, private audit logging and one-shot Google API
   writes across service adapters. Gmail audit records now include `service`.
   Set `MEGATON_AUDIT_DIR` to choose a shared audit directory.

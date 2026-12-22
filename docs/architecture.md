@@ -149,6 +149,10 @@ cannot isolate code running in the same process.
 The paragraphs below are the per-adapter contracts. Extending an adapter means
 editing its contract here in the same review.
 
+Calendar supports schedule lookup and solo events on the user's primary
+calendar. Drive supports discovery, retrieval and private My Drive uploads,
+content replacement and rename. Invitations and sharing changes are excluded.
+
 Playwright sessions and capture serve analytics validation and the consumers'
 login-gated workflows. Box upload delivers results or evidence. Gmail
 supports report delivery, explicit search and retrieval of messages, threads,
@@ -225,7 +229,7 @@ so a new module must be placed in a tier when it is added.
 | Tier | Modules |
 | --- | --- |
 | 1 | `megaton_client`, `query_runner`, `query_normalization`, `params_validator`, `result_inspector`, `batch_runner`, `job_manager`, `site_aliases`, `credentials`, `audit/`, `validation/`, `report_run`, `report_run_summary`, `report_validation`, `report_work_log`, `run_journal`, `page_ledger`, `sheets`, `gspread_lowlevel`, `ga4_helpers`, `gsc_utils`, `bigquery_utils`, `traffic`, `table_utils`, `dates` and its shims (`date_utils`, `date_template`, `periods`), `csv_validation`, `notebook`, `analysis`, `gtm_client`, `gtm_review`, `target_audience`, `cli_help`, `params_diff`, `docs_sites` |
-| 2 | `service_guard`, `audit_log`, `google_write`, `playwright_browser`, `browser_workflow`, `box_api`, `box_ui`, `gmail_client`, `gmail_audit`, `gmail_draft`, `report_gmail_draft`, `todoist_client`, `todoist_tasks`, `todoist_completion`, `docs_client`, `docs_edit`, `docs_mutate`, `docs_mutations`, `docs_mutation_io`, `docs_assets`, `google_workspace` |
+| 2 | `service_guard`, `audit_log`, `google_write`, `google_personal`, `calendar_client`, `calendar_events`, `drive_client`, `drive_files`, `playwright_browser`, `browser_workflow`, `box_api`, `box_ui`, `gmail_client`, `gmail_audit`, `gmail_draft`, `report_gmail_draft`, `todoist_client`, `todoist_tasks`, `todoist_completion`, `docs_client`, `docs_edit`, `docs_mutate`, `docs_mutations`, `docs_mutation_io`, `docs_assets`, `google_workspace` |
 | Existing utilities | the modules listed above |
 
 ### Out of Scope
