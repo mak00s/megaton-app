@@ -1329,10 +1329,14 @@ also use this selection when `token=` is omitted. An explicit string token
 conflicts with a file setting in those functions.
 
 `TodoistClient.from_token_file(path, refresh_margin=timedelta(minutes=5), clock=None, ...)`
-reads a private OAuth file. The optional clock returns an aware UTC datetime.
-Before each request the client checks expiry under an exclusive lock.
+reads an owner-only OAuth file (mode `0600`) in an owner-only directory
+(mode `0700`). The optional clock returns an aware UTC datetime.
+The client checks expiry under an exclusive lock before each read and
+before the write audit entry and Receipt claim. A task POST uses that
+prepared access token without refreshing again.
 Only GET on HTTP 401 with error code 477 can retry once after refresh.
-Task writes, code exchanges and refresh POSTs never retry.
+Task writes, code exchanges and refresh POSTs never retry. OAuth POSTs
+use a dedicated session independent of the caller's API session.
 `TodoistAuthError` derives from `TodoistError`.
 
 Use [Todoist OAuth initialization and recovery](todoist.md#oauth-file).

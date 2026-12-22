@@ -45,7 +45,7 @@ Use one private file on **one machine**. Never copy, sync or restore an old
 copy of a rotating token file. Two machines refreshing independently can
 reuse a spent refresh token and revoke all grants for that user and app.
 Keep this file and its adjacent lock outside Git and Receipt directories.
-Choose a directory you own (recommended mode `0700`) and a new filename.
+Choose a directory you own with mode `0700` and a new filename.
 Set `TOKEN_PATH` to that path and use the approved scope and expected user ID.
 
 ```bash
@@ -64,10 +64,24 @@ by the returned state, then the client secret. Keep these out of shell history.
 The CLI checks state before exchanging the code once and checks the account
 with `GET /user` before saving. Existing files require explicit `--replace`.
 The file must be a single regular file owned by you with mode `0600`.
-The parent must be owned by you and must forbid group and other writes.
+The parent directory must have mode `0700`. If the permission check fails,
+verify ownership and set the private directory to `0700` before continuing.
+`init` creates a missing token directory with that mode.
 
-The client checks expiry before each API call and refreshes within five
-minutes of expiry. Only a GET returning HTTP 401 with `error_code=477` can
+If the code exchange succeeds but account verification fails, credentials
+have been issued and the CLI does not save them. For an account mismatch,
+you can disconnect the app in Todoist settings. The CLI never revokes access.
+If saving fails, the new file may already be visible. Never reuse the code.
+Run `todoist_auth status` to check the destination. With `--replace`, an old
+file may still be present. If the new credentials were not saved, obtain
+approval and repeat `init` with a fresh authorization code.
+
+The client checks expiry before reads and prepares the access token for a
+task write before recording the attempt or claiming the Receipt. A failed
+refresh at this stage sends no task POST and leaves the Receipt path available.
+After the claim the client uses the prepared token once without another refresh.
+Code exchanges and refreshes use dedicated HTTP sessions with no retries.
+The default refresh window is five minutes. Only a GET returning HTTP 401 with `error_code=477` can
 trigger one refresh and one replay. A task POST is never replayed, even on
 401. Legacy files without a refresh token use the saved access token directly.
 
@@ -81,6 +95,9 @@ If a response omits the replacement refresh token, the client keeps the new
 access token and expiry, removes the spent refresh token and retains the marker.
 With a marker, a still-valid access token can be used until expiry or rejection.
 Never clear the marker, reuse a refresh token or remove a live lock file.
+After a forced shutdown, never restore credentials from leftover `.todoist-*`
+temporary files. Once all writers have stopped, remove the abandoned temporary
+files from the private token directory and check `todoist_auth status`.
 
 When reauthorization is required, confirm the app credentials, account and
 scope, obtain approval and repeat the `todoist_auth init` command above with
@@ -169,7 +186,7 @@ leaves the existing completion checks unchanged.
 The default private log is `~/.local/state/megaton/todoist-audit.jsonl`.
 All writes, including create, complete, rename and restore-occurrence, now
 require a pre-write audit entry by default. An unwritable log stops the
-operation with `TodoistAuditError` (a `TodoistError`) before any POST.
+operation with `TodoistAuditError` (a `TodoistError`) before any task POST.
 Set `MEGATON_TODOIST_AUDIT_LOG` to a private file to change the path.
 If logging fails, check that the current user owns the log directory
 (`~/.local/state/megaton` by default) and file, with permissions `0700`

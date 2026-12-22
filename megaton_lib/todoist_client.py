@@ -191,7 +191,10 @@ class TodoistClient:
         client._token_file = source
         return client
 
-    def _request(self, method: str, path: str, *, params=None, payload=None, request_id=None):
+    def _access_token(self):
+        return self._token_file.access(self._timeout) if self._token_file else self._token
+
+    def _request(self, method: str, path: str, *, params=None, payload=None, request_id=None, write_access=None):
         def send(access):
             headers = {"Authorization": f"Bearer {access}"}
             if request_id:
@@ -205,7 +208,9 @@ class TodoistClient:
                 raise TodoistError("Todoist request failed; no automatic retry or fallback.") from None
 
         source = self._token_file
-        access = source.access(self._session, self._timeout) if source else self._token
+        access = write_access if method == "POST" else self._access_token()
+        if not access:
+            raise TodoistAuthError("Missing prepared Todoist credentials.")
         response = send(access)
         if source and method == "GET" and response.status_code == 401:
             try:
@@ -213,7 +218,7 @@ class TodoistClient:
             except ValueError:
                 error = None
             if isinstance(error, dict) and error.get("error_code") == 477:
-                replacement = source.access(self._session, self._timeout, rejected=access)
+                replacement = source.access(self._timeout, rejected=access)
                 if replacement is not None:
                     response = send(replacement)
         if response.status_code not in (200, 201, 204):
@@ -531,6 +536,13 @@ class TodoistClient:
                         project_id=project.get("project_id"), write_status=receipt["write_status"],
                         verified=verified)
 
+        # Resolve credentials before the guard records an attempt or claims a Receipt.
+        # Keep them local to this operation, outside the Receipt and audit details.
+        try:
+            write_access = self._access_token() if apply else None
+        except TodoistAuthError as exc:
+            raise TodoistAuthError(f"No task POST was made. {exc}") from None
+
         def write():
             # Audit first so an unavailable log cannot strand an unattempted Receipt.
             receipt["write_status"] = "unknown"
@@ -538,7 +550,7 @@ class TodoistClient:
             _save(path, receipt, exclusive=True)
             verified = False
             try:
-                result = self._post_and_verify(path, receipt)
+                result = self._post_and_verify(path, receipt, write_access)
                 verified = result["verified"]
                 return result
             finally:
@@ -557,7 +569,11 @@ class TodoistClient:
             result["warnings"] = ["expected_user_id_not_set"]
         return result
 
-    def _post_and_verify(self, path, receipt):
+    def _post_and_verify(self, path, receipt, write_access):
+        def post(endpoint, body):
+            return self._request("POST", endpoint, payload=body, request_id=receipt["request_id"],
+                                 write_access=write_access)
+
         action, payload, before = receipt["action"], receipt["payload"], receipt["before"]
         try:
             if action in {"rename", "update", "label"}:
@@ -567,26 +583,23 @@ class TodoistClient:
                 else:
                     changes = {key: payload[key] for key in ("content", "description", "priority", "due_string")
                                if key in payload}
-                response = self._request("POST", f"/tasks/{payload['task_id']}",
-                                         payload=changes, request_id=receipt["request_id"])
+                response = post(f"/tasks/{payload['task_id']}", changes)
                 self._validate_task(response, payload["task_id"])
                 receipt["expected"] = {**before, **{k: v for k, v in changes.items() if k != "due_string"}}
                 if "due_string" in changes:
                     receipt["expected"]["due"] = response.get("due")
             elif action == 'restore_occurrence':
                 expected = {**before, 'due': {**before['due'], 'date': payload['occurrence_date']}}
-                response = self._request('POST', '/sync', payload={'commands': [{
+                response = post('/sync', {'commands': [{
                     'type': 'item_update', 'uuid': receipt['request_id'],
                     'args': {'id': payload['task_id'], 'due': expected['due']},
-                }]}, request_id=receipt['request_id'])
+                }]})
                 if (response.get('sync_status') or {}).get(receipt['request_id']) != 'ok':
                     raise TodoistError('Occurrence restore not acknowledged; inspect Receipt, do not repeat.')
                 receipt['expected'] = expected
             else:
-                response = self._request(
-                    "POST", "/tasks" if action == "create" else f"/tasks/{payload['task_id']}/close",
-                    payload=payload if action == "create" else None, request_id=receipt["request_id"],
-                )
+                response = post("/tasks" if action == "create" else f"/tasks/{payload['task_id']}/close",
+                                payload if action == "create" else None)
             if action == "create":
                 self._validate_task(response)
                 receipt.update(task_id=response["id"], expected=response)

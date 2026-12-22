@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -14,6 +15,7 @@ import requests
 from megaton_lib import todoist_auth as auth, todoist_completion, todoist_oauth as oauth, todoist_tasks
 from megaton_lib.audit_log import audit_path
 from megaton_lib.todoist_client import API_BASE, TodoistAuthError, TodoistClient, TodoistHTTPError
+from test_todoist_guard import FakeAPI, WRITES, prepare
 
 
 NOW = datetime(2030, 1, 1, tzinfo=timezone.utc)
@@ -36,7 +38,10 @@ def response(data, status=200):
     return SimpleNamespace(status_code=status, json=decode)
 
 
-class HTTP:
+class HTTP(AbstractContextManager):
+    def __exit__(self, *args):
+        pass
+
     def __init__(self):
         self.calls = []
         self.exchange = response(REPLY)
@@ -242,10 +247,60 @@ def test_replace_failure_never_reuses_grant(path, http, monkeypatch, failure_at)
 def test_expiry_between_preflight_and_write(path, http, tmp_path):
     times = iter([NOW, NOW + timedelta(minutes=59)])
     client = TodoistClient.from_token_file(path, clock=lambda: next(times))
-    result = client.create_task(content="Example", apply=True, receipt_path=tmp_path / "attempt.json")
+    receipt = tmp_path / "attempt.json"
+
+    def before_exchange():
+        assert not receipt.exists() and not audit_path("todoist").exists()
+
+    http.before_exchange = before_exchange
+    result = client.create_task(content="Example", apply=True, receipt_path=receipt)
     assert result["write_status"] == "rejected"
     assert [url for _, url, _ in http.calls] == [API_BASE + "/user", oauth.TOKEN_URL, API_BASE + "/tasks"]
     assert http.calls[-1][2]["headers"]["Authorization"] == "Bearer new-access"
+
+
+@pytest.mark.parametrize("operation", WRITES)
+def test_failed_pre_write_refresh_leaves_attempt_available(operation, path, http, tmp_path):
+    api = FakeAPI()
+    preview, args = prepare(api, operation)
+    assert preview(**args)["ok"]
+    # Advance time just after the last preflight GET for this operation.
+    preflight_calls = len(api.calls)
+    api.calls.clear()
+    receipt = tmp_path / "attempt.json"
+    audit = audit_path("todoist")
+
+    def clock():
+        return NOW if len(api.calls) < preflight_calls else NOW + timedelta(minutes=59)
+
+    client = TodoistClient.from_token_file(path, session=api, expected_user_id="owner", clock=clock)
+    write = getattr(client, preview.__name__)
+    http.exchange = requests.Timeout("sample-secret")
+    with pytest.raises(TodoistAuthError, match="No task POST.*Reauthorization"):
+        write(**args, receipt_path=receipt, apply=True)
+    assert len(api.calls) == preflight_calls and not api.posts
+    assert http.methods == ["POST"] and "refresh_started_at" in read(path)
+    assert not receipt.exists() and not audit.exists()
+
+    # Simulate fresh credentials after reauthorization, keeping the original Receipt path.
+    store(path, seconds=7200, access_token="new-access", refresh_token="new-refresh")
+    assert write(**args, receipt_path=receipt, apply=True)["verified"]
+    assert len(api.posts) == 1 and http.methods == ["POST"]
+    assert api.posts[0][2]["headers"]["Authorization"] == "Bearer new-access"
+    clean(receipt.read_text() + audit.read_text())
+
+
+def test_task_timeout_after_refresh_preserves_unknown_receipt(path, http, tmp_path):
+    receipt = tmp_path / "attempt.json"
+    api = FakeAPI()
+    api.post_error = requests.Timeout("new-access")
+    client = TodoistClient.from_token_file(store(path, seconds=30), session=api)
+    for _ in range(2):
+        result = client.create_task(content="Example", apply=True, receipt_path=receipt)
+        assert result["write_status"] == "unknown"
+    assert read(receipt)["write_status"] == "unknown"
+    assert len(api.posts) == 1 and http.methods == ["POST"]
+    assert json.loads(audit_path("todoist").read_text().splitlines()[-1])["write_status"] == "unknown"
 
 
 @pytest.mark.parametrize("failure", [
@@ -340,6 +395,66 @@ def init(tmp_path, monkeypatch):
                 "--expected-user-id", "owner", "--redirect-uri", "https://example.com/callback"]
         return auth.main(args + (["--replace"] if replace else []))
     return target, invoke
+
+
+def test_parent_must_be_private(init, http, capsys, monkeypatch):
+    target, invoke = init
+    store(target)
+    target.parent.chmod(0o755)
+    monkeypatch.setattr(oauth, "_private_fd", lambda *args: pytest.fail("opened a file"))
+    with pytest.raises(TodoistAuthError, match="0700"):
+        TodoistClient.from_token_file(target)
+    assert auth.main(["status", "--token-file", str(target)]) == 1
+    assert invoke(replace=True) == 1
+    out, err = capsys.readouterr()
+    clean(out + err)
+    assert not out and err.count("0700") == 2 and not http.calls
+
+
+def test_init_uses_dedicated_exchange_session(tmp_path, http):
+    account_session = HTTP()
+    target = tmp_path / "private" / "new.json"
+    oauth.TokenFile(target).initialize(client_id="example", client_secret="sample-secret",
+                                       code="sample-code", scope=SCOPE, expected_user_id="owner",
+                                       session=account_session, timeout=9)
+    assert http.methods == ["POST"] and http.calls[0][2]["timeout"] == 9
+    assert account_session.methods == ["GET"]
+    assert stat.S_IMODE(target.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("failure", ["user", "mismatch", "save", "directory_fsync"])
+def test_init_after_issuance_failure(init, http, capsys, monkeypatch, failure):
+    target, invoke = init
+    if failure == "user":
+        http.user = response({"detail": "old-access"}, 500)
+    elif failure == "mismatch":
+        http.user = response({"id": "other"})
+    elif failure == "save":
+        def fail_save(*args, **kwargs):
+            raise OSError("sample-secret")
+        monkeypatch.setattr(oauth, "_save", fail_save)
+    else:
+        fsync = os.fsync
+
+        def fail_directory(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("new-access")
+            fsync(fd)
+        monkeypatch.setattr(os, "fsync", fail_directory)
+    assert invoke() == 1
+    out, err = capsys.readouterr()
+    clean(out + err)
+    assert not out and http.methods == ["POST", "GET"]
+    assert "Credentials issued" in err and "Do not reuse" in err
+    assert "todoist_auth status" in err and "todoist_auth init" in err
+    if failure in ("user", "mismatch"):
+        assert "not saved" in err
+    else:
+        assert "Save outcome uncertain" in err
+    if failure == "mismatch":
+        assert "disconnect the app in Todoist settings" in err
+    assert target.exists() == (failure == "directory_fsync")
 
 
 @pytest.mark.parametrize("bare", [True, False])

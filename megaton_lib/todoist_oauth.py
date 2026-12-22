@@ -17,6 +17,10 @@ VERSION = "todoist-oauth/v1"
 REAUTHORIZE = "Reauthorization may be required. Check status and use todoist_auth init."
 INTERRUPTED = "Unresolved Todoist refresh. Reauthorization required via todoist_auth init."
 _FILE_ERROR = "Cannot safely access Todoist credentials. Check ownership, permissions and file format."
+_ISSUED_RECOVERY = (
+    "Do not reuse the authorization code. Check the token file with todoist_auth status. "
+    "If the new credentials were not saved, run todoist_auth init again with a new code."
+)
 
 
 def _utcnow():
@@ -40,11 +44,13 @@ def _nonempty(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def _exchange(session, timeout, form, now):
+def _exchange(timeout, form, now):
     """Submit a code or a rotating credential once. Never report response text."""
     try:
-        response = session.request("POST", TOKEN_URL, data=form, timeout=timeout, allow_redirects=False)
-        data = response.json()
+        # A fresh requests session has zero retries and no caller-installed adapters.
+        with requests.Session() as session:
+            response = session.request("POST", TOKEN_URL, data=form, timeout=timeout, allow_redirects=False)
+            data = response.json()
     except (requests.RequestException, ValueError):
         raise TodoistAuthError(f"Todoist OAuth exchange failed. {REAUTHORIZE}") from None
     if not isinstance(data, dict) or response.status_code != 200 or "error" in data:
@@ -81,8 +87,8 @@ class TokenFile:
                 self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             parent = self.path.parent.lstat()
             if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid()
-                    or parent.st_mode & 0o022):
-                raise PermissionError
+                    or stat.S_IMODE(parent.st_mode) != 0o700):
+                raise TodoistAuthError("Use a token directory you own and set its permissions to 0700.")
             lock = self.path.with_name(self.path.name + ".lock")
             fd = _private_fd(lock, os.O_RDWR | os.O_CREAT)
             try:
@@ -120,7 +126,7 @@ class TokenFile:
                         has_refresh_token=bool(record.get("refresh_token")),
                         refresh_started="refresh_started_at" in record)
 
-    def access(self, session, timeout, *, rejected=None):
+    def access(self, timeout, *, rejected=None):
         with self._locked():
             record = self._read()
             now = self.clock()
@@ -143,7 +149,7 @@ class TokenFile:
             _save(self.path, record)
             form = {k: record[k] for k in ("client_id", "client_secret", "refresh_token")}
             form["grant_type"] = "refresh_token"
-            access, refresh, expiry, scope = _exchange(session, timeout, form, now)
+            access, refresh, expiry, scope = _exchange(timeout, form, now)
             record.update(access_token=access, expires_at=expiry)
             if _nonempty(scope):
                 record["scope"] = scope
@@ -179,17 +185,30 @@ class TokenFile:
             raise TodoistAuthError("Missing authorization input.")
         with self._locked(create=True):
             self._check_destination(replace)
-            session = session if session is not None else requests.Session()
             form = dict(client_id=client_id, client_secret=client_secret, code=code)
             if redirect_uri:
                 form["redirect_uri"] = redirect_uri
-            access, refresh, expiry, granted = _exchange(session, timeout, form, self.clock())
-            account = TodoistClient(access, expected_user_id=expected_user_id,
-                                    session=session, timeout=timeout).account()
+            access, refresh, expiry, granted = _exchange(timeout, form, self.clock())
+            try:
+                account = TodoistClient(access, session=session, timeout=timeout).account()
+            except (Exception, KeyboardInterrupt):
+                raise TodoistAuthError(
+                    f"Credentials issued but not saved. Account verification failed. {_ISSUED_RECOVERY}"
+                ) from None
+            if account["id"] != expected_user_id:
+                raise TodoistAuthError(
+                    "Credentials issued but not saved. Account mismatch. "
+                    "You can disconnect the app in Todoist settings. " + _ISSUED_RECOVERY
+                )
             record = dict(schema_version=VERSION, client_id=client_id, client_secret=client_secret,
                           access_token=access, expires_at=expiry, scope=granted if _nonempty(granted) else scope)
             if refresh:
                 record["refresh_token"] = refresh
-            _save(self.path, record, exclusive=not replace)
+            try:
+                _save(self.path, record, exclusive=not replace)
+            except (Exception, KeyboardInterrupt):
+                raise TodoistAuthError(
+                    f"Credentials issued. Save outcome uncertain. {_ISSUED_RECOVERY}"
+                ) from None
             return dict(token_file=str(self.path), expires_at=expiry, scope=record["scope"],
                         has_refresh_token=bool(refresh), account_id=account["id"])

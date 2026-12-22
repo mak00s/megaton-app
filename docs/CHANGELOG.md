@@ -7,6 +7,9 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 - Todoist now supports a private rotating OAuth file via `TODOIST_TOKEN_FILE`.
   Use `todoist_auth init` for authorization and `status` for offline checks.
   Interrupted refreshes block token reuse. Existing personal tokens still work.
+  The token directory requires mode `0700`. A failed pre-write refresh
+  leaves the task Receipt path available. If authorization succeeds but
+  verification or saving fails, `init` explains how to recover safely.
 
 - Gmail message and thread exports preserve the original bytes when sizes
   match. Only inline bodies that decode as UTF-8 can pass a size mismatch.
