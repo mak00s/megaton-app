@@ -28,6 +28,28 @@ def test_create_has_no_recurrence_option(api):
     assert not api.calls
 
 
+@pytest.mark.parametrize("visibility", [None, "default", "public", "confidential"])
+def test_only_private_updates(api, visibility):
+    if visibility is None:
+        api.event.pop("visibility")
+    else:
+        api.event["visibility"] = visibility
+    api.invoke("update", *UPDATE, "--apply", ok=False)
+    assert not api.writes and not api.log.exists()
+
+
+def test_visibility_is_not_selectable(api):
+    api.invoke("create", *CREATE, "--visibility", "public", "--apply", ok=False)
+    assert not api.calls
+
+
+@pytest.mark.parametrize("name,args", [("create", CREATE), ("update", UPDATE)])
+def test_private_readback(api, name, args):
+    api.corrupt = {"visibility": "default"}
+    data = api.invoke(name, *args, "--apply", ok=False)
+    assert data["errors"] == ["ReadbackFailed"] and len(api.writes) == 1
+
+
 def test_conditional_patch_rejected_after_get(api):
     respond = api.respond
 

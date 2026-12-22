@@ -14,7 +14,7 @@ GUARD = ServiceGuard("calendar", OPERATIONS)
 
 def create_parser():
     parser = build_parser(
-        description="Read Calendar and manage solo primary events.",
+        description="Read Calendar and manage private solo primary events.",
         examples=[
             "python -m megaton_lib.calendar_events calendars --account ALIAS",
             "python -m megaton_lib.calendar_events create --account ALIAS --title Focus --start 2030-01-01 --end 2030-01-02",

@@ -74,6 +74,7 @@ def _solo(event, account):
 
     return (
         mine(event.get("organizer", {}))
+        and event.get("visibility") == "private"
         and not event.get("attendeesOmitted")
         and not event.get("attendees")
         and "recurrence" not in event
@@ -167,7 +168,7 @@ def run(api, args, result, guard):
 
     current = {}
     if creating:
-        body["id"] = event_id
+        body.update(id=event_id, visibility="private")
     else:
         current = get()
         if (
@@ -178,7 +179,7 @@ def run(api, args, result, guard):
             raise InputError("Event changed. Read event again.")
         if not _solo(current, account):
             raise InputError(
-                "Only non-recurring events organized by this account with no attendees are supported."
+                "Only private, non-recurring events organized by this account with no attendees are supported."
             )
     if "start" in body or "end" in body:
         merged = {**current, **body}

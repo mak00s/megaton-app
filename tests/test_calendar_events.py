@@ -47,7 +47,12 @@ class Calendar(Fake):
 @pytest.fixture
 def api(monkeypatch, tmp_path, capsys):
     fake = Calendar(cli, monkeypatch, tmp_path, capsys)
-    fake.event = dict(id="abc", etag='"1"', organizer={"self": True, "email": "owner"})
+    fake.event = dict(
+        id="abc",
+        etag='"1"',
+        visibility="private",
+        organizer={"self": True, "email": "owner"},
+    )
     fake.corrupt = {}
     return fake
 
@@ -82,6 +87,7 @@ def test_contract(api, name, args, methods):
         _, p, h = api.calls[-2]
         assert p["sendUpdates"] == "none" and p["calendarId"] == "primary"
         assert set(p["body"]) <= {
+            "visibility",
             "id",
             "summary",
             "description",
@@ -90,8 +96,10 @@ def test_contract(api, name, args, methods):
             "end",
         }
         if name == "update":
+            assert "visibility" not in p["body"]
             assert h == {"If-Match": '"1"'} and p["eventId"] == "abc"
         else:
+            assert p["body"]["visibility"] == "private"
             assert re.fullmatch("[a-v0-9]{32}", p["body"]["id"])
         assert data["verified"] and data["event"]["etag"] == '"2"'
         assert [r["phase"] for r in api.records()] == ["before_write", "result"]

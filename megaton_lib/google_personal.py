@@ -149,7 +149,10 @@ def main(argv, parser, guard, client):
                 apply=False,
                 phase="result",
                 ok=True,
-                count=len(data.get("items", [data])),
+                count=data.get("permission_count", len(data.get("items", [data]))),
+                details={"owner_only": data["owner_only"]}
+                if "owner_only" in data
+                else None,
             )
         result.update(data, ok=True, exit_code=0)
     except Exception as exc:
@@ -163,6 +166,8 @@ def main(argv, parser, guard, client):
                 result["next_action"] = (
                     "結果不明。再送せず、名前で検索して親フォルダーを確認してください。"
                 )
+            if isinstance(exc, ReadbackFailed) and isinstance(exc.original, InputError):
+                result["next_action"] += str(exc.original)
         elif isinstance(exc, (InputError, AccountMismatchError, audit_log.AuditError)):
             result["next_action"] = str(exc)
         else:

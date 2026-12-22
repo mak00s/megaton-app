@@ -130,6 +130,43 @@ def _private(meta):
     )
 
 
+def _permission_summary(api, file_id, account, *, checking=False):
+    """Only return aggregate information. A write requires a single complete page."""
+    count = 0
+    token = None
+    while True:
+        first_page = token is None
+        try:
+            page = (
+                api.permissions()
+                .list(
+                    fileId=file_id,
+                    supportsAllDrives=True,
+                    pageToken=token,
+                    fields="nextPageToken,permissions(role,type,emailAddress)",
+                )
+                .execute()
+            )
+            entries = page["permissions"]
+            count += len(entries)
+            token = page.get("nextPageToken")
+        except Exception:
+            raise InputError(
+                "共有の状態を確かめられません。permissions.list を取得できませんでした。"
+                "drive.file はアプリがアクセスできる対象に限られます。"
+                "権限の閲覧には drive.metadata.readonly でも対応できます。"
+            ) from None
+        if not token or checking:
+            break
+    owner = entries[0] if first_page and not token and count == 1 else {}
+    return {
+        "permission_count": None if token else count,
+        "owner_only": owner.get("role") == "owner"
+        and owner.get("type") == "user"
+        and (owner.get("emailAddress") or "").casefold() == account.casefold(),
+    }
+
+
 def _checked(api, file_id, *, require_creator=False):
     try:
         fields = FIELDS + ",appProperties" if require_creator else FIELDS
@@ -137,6 +174,7 @@ def _checked(api, file_id, *, require_creator=False):
     except Exception:
         raise InputError(
             "対象を確かめられません。drive.file ではアプリがアクセスできる対象に限られます。"
+            "--allow-unmarked を付けてもアクセス権は増えません。"
         ) from None
     if not (
         _private(meta)
@@ -144,9 +182,10 @@ def _checked(api, file_id, *, require_creator=False):
         and (file_id == "root" or meta["id"] == file_id)
     ):
         raise InputError("Cannot confirm private, active My Drive ownership.")
-    if require_creator and meta.get("appProperties", {}).get(CREATOR_KEY) != "1":
+    if require_creator and (meta.get("appProperties") or {}).get(CREATOR_KEY) != "1":
         raise InputError(
-            "drive.file ではこの道具が作成したファイルか確かめられません。"
+            "この道具の作成目印がありません。対象を確認して --allow-unmarked を明示してください。"
+            "drive.file のアクセス範囲は変わりません。"
         )
     return meta
 
@@ -186,20 +225,25 @@ def run(api, args, result, guard):
     if name == "meta":
         return {"file": _meta(api, args.file_id)}
     if name == "permissions":
-        return {
-            "items": pages(
-                api.permissions().list,
-                "permissions",
-                fileId=args.file_id,
-                supportsAllDrives=True,
-                fields="nextPageToken,permissions(role,type,displayName,emailAddress)",
-            )
-        }
+        return _permission_summary(api, args.file_id, result["account"])
     if name == "export":
         return _export(api, args)
     if name not in ("create", "update"):
         raise InputError("Unsupported file operation.")
     creating = name == "create"
+    if not creating:
+        result["allow_unmarked"] = args.allow_unmarked
+
+    def check_permissions(target):
+        result.update(permission_count=None, owner_only=False)
+        result.update(
+            _permission_summary(api, target, result["account"], checking=True)
+        )
+        if not result["owner_only"]:
+            raise InputError(
+                "共有の状態を確かめられません。確認済みの本人の所有権1件だけが必要です。"
+            )
+
     if args.name is not None and not args.name.strip():
         raise InputError("File name cannot be blank.")
     media, checksum = _upload(args.input) if args.input is not None else (None, None)
@@ -211,6 +255,8 @@ def run(api, args, result, guard):
         if parent.get("mimeType") != FOLDER:
             raise InputError("Parent must be a folder.")
         parents = [parent["id"]]
+        if args.parent_id is not None:
+            check_permissions(parents[0])
         # drive.file can also expose files opened through other tools on this client.
         body.update(
             name=args.name or Path(args.input).name,
@@ -235,10 +281,11 @@ def run(api, args, result, guard):
         expected_name = body["name"]
     else:
         file_id = args.file_id
-        require_creator = PREFIX + "drive" not in args.grants
+        require_creator = not args.allow_unmarked
         preview.update(
-            scope="drive.file" if require_creator else "drive",
+            scope="drive" if PREFIX + "drive" in args.grants else "drive.file",
             requires_creator_marker=require_creator,
+            allow_unmarked=args.allow_unmarked,
         )
         current = _checked(api, file_id, require_creator=require_creator)
         if not args.expected_version or current.get("version") != args.expected_version:
@@ -246,6 +293,7 @@ def run(api, args, result, guard):
         parents = list(current.get("parents") or [])
         if not parents or current["mimeType"] in (FOLDER, NATIVE + "shortcut"):
             raise InputError("Expected a file with a known parent.")
+        check_permissions(file_id)
         native = current["mimeType"].startswith(NATIVE)
         if native:
             expected_type = current["mimeType"]
@@ -270,6 +318,7 @@ def run(api, args, result, guard):
                 latest = _checked(api, parents[0])
                 if latest.get("mimeType") != FOLDER:
                     raise InputError("Parent is no longer a folder.")
+                check_permissions(parents[0])
         else:
             latest = _checked(api, file_id, require_creator=require_creator)
             if (
@@ -278,6 +327,7 @@ def run(api, args, result, guard):
                 or latest.get("mimeType") != current["mimeType"]
             ):
                 raise InputError("File changed.")
+            check_permissions(file_id)
 
     def write():
         params = dict(body=body, fields="id")
@@ -290,6 +340,10 @@ def run(api, args, result, guard):
         )
         try:
             recheck()
+        except InputError as exc:
+            raise DriveWriteSkipped(
+                f"直前の確認で停止し、書き込んでいません。{exc}"
+            ) from None
         except Exception:
             raise DriveWriteSkipped(
                 "直前の確認に失敗したため書き込んでいません。対象を再確認してください。"
@@ -302,6 +356,9 @@ def run(api, args, result, guard):
             return None
         result["file_id"] = saved_id
         saved = _meta(api, saved_id)
+        if creating and args.parent_id is not None:
+            check_permissions(parents[0])
+        check_permissions(saved_id)
         if (
             _private(saved)
             and saved.get("id") == saved_id
@@ -319,7 +376,16 @@ def run(api, args, result, guard):
             return {"file": saved, "verification": "content_checksum"}
         return None
 
-    details = {"file_id": file_id, "parent_id": parents[0]}
+    def details():
+        return {
+            "file_id": result["file_id"],
+            "parent_id": parents[0],
+            **{
+                key: result[key]
+                for key in ("allow_unmarked", "permission_count", "owner_only")
+                if key in result
+            },
+        }
 
     def record(applied, exception=None):
         write_audit(
@@ -331,7 +397,7 @@ def run(api, args, result, guard):
             ok=exception is None,
             count=int(exception is None),
             exception=exception,
-            details={**details, "file_id": result["file_id"], "applied": applied},
+            details={**details(), "applied": applied},
         )
 
     # The guard snapshots details before the upload. Only readback knows an import's ID.
@@ -340,7 +406,7 @@ def run(api, args, result, guard):
             name,
             account=result["account"],
             apply=args.apply,
-            details=details,
+            details=details(),
             preview=lambda: {"preview": preview},
             write=write,
             readback=readback,

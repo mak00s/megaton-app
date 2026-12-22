@@ -39,6 +39,13 @@ class Drive(Fake):
             return self.item.copy()
         if action == "files.generateIds":
             return {"ids": ["new"]}
+        if action == "permissions.list":
+            assert "displayName" not in p["fields"]
+            return {
+                "permissions": [
+                    {"type": "user", "role": "owner", "emailAddress": "owner"}
+                ]
+            }
         if action.endswith(".list"):
             return {
                 action.split(".")[0]: [
@@ -74,6 +81,7 @@ def api(monkeypatch, tmp_path, capsys):
         mimeType="text/plain",
         parents=["parent"],
         md5Checksum="original",
+        appProperties={client.CREATOR_KEY: "1"},
         version="1",
         size="15",
         modifiedTime="2030-01-01T00:00:00Z",
@@ -91,11 +99,24 @@ def api(monkeypatch, tmp_path, capsys):
     "name,methods",
     [
         ("search", ["files.list"] * 2),
-        ("permissions", ["permissions.list"] * 2),
+        ("permissions", ["permissions.list"]),
         ("meta", ["files.get"]),
         ("export", ["files.get", "files.get_media"]),
-        ("create", ["files.get", "files.generateIds", "files.create", "files.get"]),
-        ("update", ["files.get", "files.get", "files.update", "files.get"]),
+        (
+            "create",
+            [
+                "files.get",
+                "files.generateIds",
+                "files.create",
+                "files.get",
+                "permissions.list",
+            ],
+        ),
+        (
+            "update",
+            ["files.get", "permissions.list"] * 2
+            + ["files.update", "files.get", "permissions.list"],
+        ),
     ],
 )
 def test_contract(api, name, methods, tmp_path):
@@ -128,9 +149,13 @@ def test_contract(api, name, methods, tmp_path):
             "and mimeType = 'text/plain' and modifiedTime > '2030-01-01T00:00:00Z'"
         )
     if name == "permissions":
-        assert "emailAddress" in api.calls[-1][1]["fields"] and len(data["items"]) == 4
+        assert (
+            "emailAddress" in api.calls[-1][1]["fields"]
+            and data["permission_count"] == 1
+        )
+        assert data["owner_only"] and "items" not in data
     if write:
-        p = api.calls[-2][1]
+        p = api.calls[-3][1]
         assert set(p) <= {"body", "fields", "media_body", "fileId"}
         if name == "update":
             assert p["body"] == {"name": "private-name"} and p["fileId"] == "item"
@@ -211,8 +236,9 @@ def test_convert(api):
         "files.get",
         "files.create",
         "files.get",
+        "permissions.list",
     ]
-    assert api.calls[-2][1]["body"] == {
+    assert api.calls[-3][1]["body"] == {
         "name": api.source.name,
         "parents": ["parent"],
         "mimeType": client.CONVERSIONS["document"],
@@ -234,7 +260,7 @@ def test_content_only(api):
         "update", *FILE, "--expected-version", "1", *api.upload, "--apply"
     )
     assert data["file"]["name"] == "original"
-    assert api.calls[-2][1]["body"] == {}
+    assert api.calls[-3][1]["body"] == {}
 
 
 def test_export(api, tmp_path):
@@ -267,6 +293,7 @@ def test_scopes(monkeypatch, tmp_path, capsys):
 
 
 def test_file_grant_requires_creation_marker(api):
+    api.item.pop("appProperties")
     api.grants = {
         cli.common.PREFIX + "drive.file",
         cli.common.PREFIX + "drive.readonly",
@@ -275,7 +302,7 @@ def test_file_grant_requires_creation_marker(api):
     assert not api.writes and "drive.file" in data["next_action"]
     api.item["appProperties"] = {client.CREATOR_KEY: "1"}
     api.invoke("update", *UPDATE, "--apply")
-    assert "media_body" not in api.calls[-2][1]
+    assert "media_body" not in api.calls[-3][1]
 
 
 def test_metadata_only(api):

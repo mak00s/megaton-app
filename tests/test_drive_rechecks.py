@@ -1,11 +1,166 @@
 """Drive races, least privilege, verification and export safety."""
 
+import json
 import os
 from types import SimpleNamespace
 
 import pytest
 
 from test_drive_files import FILE, UPDATE, api as api, client
+
+
+OWNER = {"type": "user", "role": "owner", "emailAddress": "OWNER"}
+OTHER = {
+    "type": "user",
+    "role": "owner",
+    "emailAddress": "private-peer",
+    "displayName": "private-display",
+}
+
+
+def permission_response(api, target, attempt, page):
+    respond = api.respond
+    seen = []
+
+    def scripted(action, params):
+        if action == "permissions.list" and params["fileId"] == target:
+            seen.append(params)
+            if len(seen) == attempt:
+                if page is None:
+                    raise PermissionError("private-peer")
+                return page
+        return respond(action, params)
+
+    api.respond = scripted
+    return seen
+
+
+def assert_redacted(api, data):
+    text = json.dumps(data)
+    if api.log.exists():
+        text += api.log.read_text()
+    assert "private-peer" not in text and "private-display" not in text
+
+
+@pytest.mark.parametrize("name", ["create", "update"])
+@pytest.mark.parametrize("phase", ["preview", "preflight", "final"])
+@pytest.mark.parametrize(
+    "page",
+    [
+        {"permissions": [OWNER, OTHER]},
+        {"permissions": [OTHER]},
+        {"permissions": [dict(OWNER, type="anyone")]},
+        {"permissions": [dict(OWNER, type="domain")]},
+        {"permissions": [dict(OWNER, type="group")]},
+        {"permissions": [dict(OWNER, role="writer")]},
+        {"permissions": []},
+        {"permissions": [OWNER], "nextPageToken": "more"},
+        None,
+    ],
+    ids=[
+        "two",
+        "other",
+        "anyone",
+        "domain",
+        "group",
+        "writer",
+        "empty",
+        "partial",
+        "denied",
+    ],
+)
+def test_permission_rejection(api, name, phase, page):
+    api.grants = {client.PREFIX + "drive.file"}
+    assert api.item["shared"] is False and api.parent["shared"] is False
+    args = [*api.upload, "--parent-id", "parent"] if name == "create" else UPDATE
+    target = "parent" if name == "create" else "item"
+    attempt = 2 if phase == "final" else 1
+    seen = permission_response(api, target, attempt, page)
+    data = api.invoke(
+        name, *args, *([] if phase == "preview" else ["--apply"]), ok=False
+    )
+    assert len(seen) == attempt and not api.writes
+    assert data["applied"] is False and data["owner_only"] is False
+    if page is None:
+        assert (
+            "permissions.list" in data["next_action"]
+            and "drive.file" in data["next_action"]
+        )
+    if phase == "final":
+        before, after = api.records()
+        assert (
+            before["owner_only"]
+            and after["applied"] is False
+            and not after["owner_only"]
+        )
+    else:
+        assert not api.log.exists()
+    assert_redacted(api, data)
+
+
+@pytest.mark.parametrize("target,attempt", [("parent", 3), ("new", 1), ("item", 3)])
+def test_permissions_change_on_readback(api, target, attempt):
+    seen = permission_response(api, target, attempt, {"permissions": [OWNER, OTHER]})
+    args = (
+        ["update", *UPDATE]
+        if target == "item"
+        else ["create", *api.upload, "--parent-id", "parent"]
+    )
+    data = api.invoke(*args, "--apply", ok=False)
+    assert len(seen) == attempt and len(api.writes) == 1
+    assert (
+        data["applied"]
+        and not data["verified"]
+        and data["errors"] == ["ReadbackFailed"]
+    )
+    assert data["permission_count"] == 2 and not api.records()[-1]["owner_only"]
+    assert_redacted(api, data)
+
+
+def test_permission_read_is_aggregate(api):
+    seen = permission_response(
+        api, "item", 1, {"permissions": [OTHER], "nextPageToken": "more"}
+    )
+    data = api.invoke("permissions", *FILE)
+    assert seen[1]["pageToken"] == "more"
+    assert (
+        data["permission_count"] == 2 and not data["owner_only"] and "items" not in data
+    )
+    assert api.records()[0]["count"] == 2
+    assert_redacted(api, data)
+
+
+def test_unmarked_requires_explicit_override_with_full_drive(api):
+    api.item.pop("appProperties")
+    data = api.invoke("update", *UPDATE, "--apply", ok=False)
+    assert "--allow-unmarked" in data["next_action"] and not api.writes
+    args = [*UPDATE, "--allow-unmarked"]
+    preview = api.invoke("update", *args)
+    assert preview["allow_unmarked"] and preview["preview"]["allow_unmarked"]
+    assert not preview["preview"]["requires_creator_marker"] and not api.log.exists()
+    data = api.invoke("update", *args, "--apply")
+    assert (
+        data["allow_unmarked"] and data["verified"] and api.writes == ["files.update"]
+    )
+    before, after = api.records()
+    assert before["allow_unmarked"] and after["allow_unmarked"]
+
+
+def test_override_preserves_permissions_and_scope_limits(api):
+    api.item.pop("appProperties")
+    args = [*UPDATE, "--allow-unmarked", "--apply"]
+    permission_response(api, "item", 1, {"permissions": [OWNER, OTHER]})
+    data = api.invoke("update", *args, ok=False)
+    assert not data["owner_only"] and not api.writes
+    assert_redacted(api, data)
+    api.grants = {client.PREFIX + "drive.file"}
+    api.denied = True
+    data = api.invoke("update", *args, ok=False)
+    assert (
+        "drive.file" in data["next_action"]
+        and "--allow-unmarked" in data["next_action"]
+    )
+    assert not api.writes and not api.log.exists()
 
 
 @pytest.fixture
@@ -44,6 +199,7 @@ def rename(api):
         ("ownedByMe", False),
         ("trashed", True),
         ("mimeType", client.FOLDER),
+        ("appProperties", {}),
     ],
 )
 def test_update_race(changing, field, value):
@@ -76,6 +232,7 @@ def test_parent_race(changing, change):
     assert [c[0] for c in api.calls] == [
         "about.get",
         "files.get",
+        "permissions.list",
         "files.generateIds",
         "files.get",
     ]
@@ -100,9 +257,7 @@ def test_preview_marker(api, scope):
     api.grants = {client.PREFIX + scope}
     api.item["appProperties"] = {client.CREATOR_KEY: "1"}
     preview = api.invoke("update", *UPDATE)["preview"]
-    assert preview["scope"] == scope and preview["requires_creator_marker"] is (
-        scope == "drive.file"
-    )
+    assert preview["scope"] == scope and preview["requires_creator_marker"] is True
     assert not api.writes and not api.log.exists()
 
 

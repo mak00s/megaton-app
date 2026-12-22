@@ -49,6 +49,11 @@ def create_parser():
             sub.add_argument("--convert", choices=client.CONVERSIONS)
         if name == "update":
             sub.add_argument("--expected-version", required=True)
+            sub.add_argument(
+                "--allow-unmarked",
+                action="store_true",
+                help="Allow a file without the creation marker. Ownership and permission checks still apply.",
+            )
     return parser
 
 

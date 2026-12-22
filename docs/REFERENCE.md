@@ -596,8 +596,8 @@ that perform their own verification. Both `WriteOutcomeUnknown` and
 
 ### Personal Calendar and Drive
 
-- [Calendar](calendar.md) — `python -m megaton_lib.calendar_events` で予定と空き時間を取得し、本人だけの予定を作成・更新する。
-- [Drive](drive.md) — `python -m megaton_lib.drive_files` で検索・取得・権限の閲覧と非共有ファイルの作成・更新を行う。
+- [Calendar](calendar.md) — `python -m megaton_lib.calendar_events` で予定と空き時間を取得し、本人だけの非公開予定を作成・更新する。
+- [Drive](drive.md) — `python -m megaton_lib.drive_files` で検索・取得、権限の件数と本人だけが所有するかの確認、非共有ファイルの作成・更新を行う。
 
 どちらも `--account` で本人を照合し、書き込みは下見が既定。`--apply` で一度だけ実行し、読み戻して確認する。
 

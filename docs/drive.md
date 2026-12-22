@@ -1,7 +1,7 @@
 # Google Drive
 
 Use `python -m megaton_lib.drive_files COMMAND --account ALIAS`.
-Treat output as private, including permission identities and file links.
+Treat output as private, including file links.
 
 | Command | Inputs | Scope |
 | --- | --- | --- |
@@ -11,14 +11,23 @@ Treat output as private, including permission identities and file links.
 | export | --file-id, --output, optional --format | drive.readonly |
 | permissions | --file-id | drive.metadata.readonly |
 | create | --input, optional --name, --parent-id, --convert | drive.file or drive |
-| update | --file-id, --expected-version, --input and/or --name | drive.file or drive |
+| update | --file-id, --expected-version, --input and/or --name, optional --allow-unmarked | drive.file or drive |
 
 The table lists minimum read scopes. `drive.readonly` also covers metadata.
-Write scopes also cover reads within their reach. Prefer `drive.file` for
-app-created files. Google limits access to files authorized for the app.
-Creates set a private appProperties marker. With drive.file alone or with
-read scopes, update also requires this marker because an OAuth client can
-have access to files created elsewhere.
+Use separate tokens for Calendar, Drive writes (`drive.file` only) and
+Drive reads (`drive.readonly`). Avoid the broad `drive` grant. In a store
+with one token per account, aliases for the same account share that token.
+Use isolated credential stores to keep grants separate for the same account.
+With `drive.file` alone, plan on permissions.list working only for files and
+folders created by the app. Google enforces app access. This CLI does not
+create folders, so an existing parent may be inaccessible. Use the My Drive
+root when appropriate.
+
+Creates set a private appProperties marker. Update requires this marker
+even with full Drive access. For a reviewed, accessible file without the
+marker, `--allow-unmarked` records `allow_unmarked=true` in the preview,
+apply result and audit records. It cannot grant access to a file or bypass
+any ownership, sharing or version checks.
 Inaccessible parents or files stop the operation. All commands check the
 account via about.get. No consent or scope changes are automatic.
 
@@ -27,6 +36,16 @@ drives and trash. It combines escaped filters with AND. Rows include
 `ownedByMe` and `shared` (null when unavailable). With an explicit file ID,
 meta, export and permissions can access shared drives too, subject to file
 permissions and OAuth scopes.
+
+The permissions command returns only `permission_count` and `owner_only`
+for the access list. Writes require exactly one user permission with the
+owner role and the checked account's email. An incomplete page, additional
+entry or unreadable list stops the operation even when `shared=false`.
+Preview and the final pre-write check inspect the explicitly selected
+parent or update target. Readback checks the saved file and any explicitly
+selected parent. The implicit root needs no parent permission lookup.
+An incomplete write check reports a null count. A failed check after the
+write requires inspection without retrying.
 
 Export writes a temporary 0600 file in the destination directory, then
 links it into place without overwriting. A symlink as the immediate parent
