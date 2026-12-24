@@ -341,7 +341,7 @@ def _empty_target(nodes, anchor, original):
         raise DocsEditError("Expected only existing plain empty paragraphs between the two anchors.")
     if len(candidates) > 1 and "index" not in anchor:
         raise DocsEditError("Multiple empty paragraphs between anchors; specify their zero-based index.")
-    return candidates[_index(anchor.get("index", 0), len(candidates), "empty paragraph")]
+    return candidates[_index(anchor.get("index", 0), len(candidates), "empty paragraph")], (before, after + 1)
 
 
 def _paragraph(spec):
@@ -418,6 +418,8 @@ class DocsMutationPlan:
         if digest != _digest(value):
             raise DocsEditError("Mutation plan digest mismatch.")
         required = {"schema_version", "document_id", "tab_id", "revision_id", "operations", "stages", "before", "after", "other_tabs", "assets", "context"}
+        if value.get("concurrency") == "scoped" and isinstance(value.get("style_context"), str):
+            required.update({"concurrency", "style_context"})
         if set(value) != required:
             raise DocsEditError("Invalid mutation plan fields.")
         return cls(_json({**value, "digest": digest}))
@@ -431,13 +433,21 @@ class DocsMutationPlan:
 
     def preview(self):
         p = self.to_dict()
+        summary = [{"operation_id": s["id"], "operation": s["operation"], "range": s["range"],
+                    "write_phases": s["phases"]} for s in p["stages"]]
+        if p.get("concurrency") == "scoped":
+            from .docs_mutation_scope import window
+
+            for item, stage in zip(summary, p["stages"]):
+                item["guarded_range"] = list(window(stage))
+                item["concurrency"] = "scoped"
         return {"schema_version": SCHEMA, "mode": "dry_run", "ok": True, "verified": False,
-                "write_status": "not_started", "plan": p,
-                "summary": [{"operation_id": s["id"], "operation": s["operation"], "range": s["range"],
-                             "write_phases": s["phases"]} for s in p["stages"]]}
+                "write_status": "not_started", "plan": p, "summary": summary}
 
 
-def plan_mutations(document, *, operations, tab_id=None):
+def plan_mutations(document, *, operations, tab_id=None, concurrency="strict"):
+    if concurrency not in ("strict", "scoped"):
+        raise DocsEditError("Concurrency must be strict or scoped.")
     tab = _select(document, tab_id)
     tid = _tab_id(tab["tabProperties"]["tabId"])
     if not document.get("revisionId") or _has_suggestions(tab):
@@ -463,7 +473,7 @@ def plan_mutations(document, *, operations, tab_id=None):
         if kind == "replace_text" and isinstance(anchor, dict) and anchor.get("kind") == "table_cell":
             i, cell, target = _cell_target(nodes, anchor)
         elif kind == "delete_empty_paragraph":
-            i = _empty_target(nodes, anchor, original)
+            i, empty_guard = _empty_target(nodes, anchor, original)
         else:
             if kind == "delete_table":
                 if not isinstance(anchor, dict) or anchor.get("kind") != "table" or anchor.get("operation_id"):
@@ -480,6 +490,8 @@ def plan_mutations(document, *, operations, tab_id=None):
         stage = {"id": oid, "operation": kind, "before": deepcopy(nodes), "index": i,
                  "range": [i, i + 1], "phases": ["write"], "anchor_before": deepcopy(nodes[i - 1]) if i else None,
                  "anchor_after": deepcopy(nodes[i + 1]) if i + 1 < len(nodes) else None}
+        if kind == "delete_empty_paragraph" and concurrency == "scoped":
+            stage["guard_range"] = list(empty_guard)
         if kind in {"insert_paragraphs", "insert_image", "insert_table"}:
             at = i + (position == "after")
             # Inserting after the final paragraph needs special terminal-newline
@@ -644,6 +656,10 @@ def plan_mutations(document, *, operations, tab_id=None):
                "revision_id": document["revisionId"], "operations": deepcopy(operations),
                "stages": stages, "before": before, "after": nodes, "assets": assets,
                "other_tabs": _other_tabs(document, tid), "context": _context(document, tab)}
+    if concurrency == "scoped":
+        from .docs_mutation_scope import style_context
+
+        payload.update(concurrency="scoped", style_context=style_context(document, tab))
     return DocsMutationPlan.from_dict({**payload, "digest": _digest(payload)})
 
 
@@ -942,12 +958,23 @@ def verify_mutation_plan(client, plan, *, receipt=None):
     if receipt and (receipt.get("plan_digest") != p["digest"] or receipt.get("schema_version") != RECEIPT_SCHEMA):
         raise DocsEditError("Receipt does not belong to this plan.")
     document = _read_document(client, p["document_id"])
-    mismatch = _check(document, p, p["after"], receipt.get("objects", {}))
+    outside = {}
+    if p.get("concurrency") == "scoped":
+        from . import docs_mutation_scope
+
+        try:
+            changes = docs_mutation_scope.verify(document, p, receipt.get("objects", {}))
+            mismatch = []
+            outside = {"outside_scope_changes": changes}
+        except DocsEditError:
+            mismatch = ["reviewed_scope_mismatch"]
+    else:
+        mismatch = _check(document, p, p["after"], receipt.get("objects", {}))
     cleanup_ok = receipt.get("cleanup_status", "complete") == "complete"
     return {"schema_version": SCHEMA, "verified": not mismatch,
             "write_status": receipt.get("write_status", "not_observed"), "revision_id": document.get("revisionId"),
             "operations": [{"operation_id": s["id"], "verified": not mismatch} for s in p["stages"]],
-            "mismatches": mismatch, "cleanup_status": receipt.get("cleanup_status", "not_observed"),
+            "mismatches": mismatch, "cleanup_status": receipt.get("cleanup_status", "not_observed"), **outside,
             "next_step": "done" if not mismatch and cleanup_ok else "Inspect; do not automatically reapply.",
             "ok": not mismatch and cleanup_ok}
 
@@ -961,9 +988,15 @@ def apply_mutation_plan(client, plan, *, apply=False, approved_digest=None, rece
         raise DocsEditError("Apply requires the approved digest and a new private receipt path.")
     from .docs_mutation_io import create_receipt, save_receipt
     fresh = _read_document(client, p["document_id"])
-    rebuilt = plan_mutations(fresh, operations=p["operations"], tab_id=p["tab_id"])
-    if rebuilt.to_dict() != p:
-        raise DocsEditError("Document, image or plan changed; plan and review again.")
+    scoped = p.get("concurrency") == "scoped"
+    if scoped:
+        from . import docs_mutation_scope
+
+        docs_mutation_scope.preflight(fresh, p)
+    else:
+        rebuilt = plan_mutations(fresh, operations=p["operations"], tab_id=p["tab_id"])
+        if rebuilt.to_dict() != p:
+            raise DocsEditError("Document, image or plan changed; plan and review again.")
     if p["assets"] and image_stager is None:
         raise DocsEditError("Images require an explicitly authorized temporary image stager.")
     receipt = {"schema_version": RECEIPT_SCHEMA, "plan_digest": p["digest"], "document_id": p["document_id"],
@@ -975,17 +1008,29 @@ def apply_mutation_plan(client, plan, *, apply=False, approved_digest=None, rece
         for asset in p["assets"]:
             assets[asset["operation_id"]] = image_stager.stage(asset, receipt, receipt_path)
         # Uploads are external writes too, but must not weaken the Docs guard.
-        current = _read_document(client, p["document_id"])
-        if current.get("revisionId") != p["revision_id"]:
-            raise DocsEditError("Revision changed during image staging.")
-        for stage in p["stages"]:
-            if _check(current, p, stage["before"], receipt["objects"]):
+        if not scoped:
+            current = _read_document(client, p["document_id"])
+            if current.get("revisionId") != p["revision_id"]:
+                raise DocsEditError("Revision changed during image staging.")
+        for stage, operation in zip(p["stages"], p["operations"]):
+            if not scoped and _check(current, p, stage["before"], receipt["objects"]):
                 raise DocsEditError("Intermediate document differs from the reviewed plan.")
+            intermediate = None
             for phase in stage["phases"]:
-                requests = _compile(stage, current, p["tab_id"], phase, assets.get(stage["id"]))
+                if scoped:
+                    current = _read_document(client, p["document_id"])
+                    batch = docs_mutation_scope.prepare(
+                        current, p, stage, operation, phase, receipt["objects"], intermediate)
+                    compiled_stage = batch.stage
+                else:
+                    compiled_stage = stage
+                requests = _compile(compiled_stage, current, p["tab_id"], phase, assets.get(stage["id"]))
                 if not requests:
                     continue
                 entry = {"operation_id": stage["id"], "phase": phase, "write_status": "unknown"}
+                if scoped:
+                    entry.update(required_revision_id=current["revisionId"],
+                                 outside_before_write=batch.outside_before_write)
                 receipt["stages"].append(entry)
                 receipt["write_status"] = "unknown"
                 save_receipt(receipt_path, receipt)
@@ -1001,16 +1046,28 @@ def apply_mutation_plan(client, plan, *, apply=False, approved_digest=None, rece
                         receipt["objects"][stage["id"]] = reply["insertInlineImage"]["objectId"]
                 save_receipt(receipt_path, receipt)
                 current = _read_document(client, p["document_id"])
-                if not revision or current.get("revisionId") != revision:
-                    raise DocsEditError("Missing or changed post-write revision; inspect before continuing.")
-                if phase != stage["phases"][-1]:
-                    _check_table_intermediate(current, p, stage, phase, receipt["objects"])
-            mismatch = _check(current, p, stage["after"], receipt["objects"])
-            if mismatch:
-                receipt["mismatches"] = mismatch
-                raise DocsEditError("Readback mismatch; inspect without replaying.")
+                if scoped:
+                    entry["readback_revision_id"] = current.get("revisionId")
+                    intermediate, outside = docs_mutation_scope.readback(
+                        current, p, stage, phase, batch, revision, receipt["objects"])
+                    entry["outside_during_readback"] = outside
+                    entry["outside_readback_state"] = (
+                        "unchanged" if not outside else "changed_at_batch_revision"
+                        if current["revisionId"] == revision else "changed_after_batch_revision")
+                else:
+                    if not revision or current.get("revisionId") != revision:
+                        raise DocsEditError("Missing or changed post-write revision; inspect before continuing.")
+                    if phase != stage["phases"][-1]:
+                        _check_table_intermediate(current, p, stage, phase, receipt["objects"])
+            if not scoped:
+                mismatch = _check(current, p, stage["after"], receipt["objects"])
+                if mismatch:
+                    receipt["mismatches"] = mismatch
+                    raise DocsEditError("Readback mismatch; inspect without replaying.")
             receipt.setdefault("operations", []).append({"operation_id": stage["id"], "verified": True})
             save_receipt(receipt_path, receipt)
+        if scoped:
+            receipt["outside_scope_changes"] = docs_mutation_scope.verify(current, p, receipt["objects"])
         receipt.update(write_status="acknowledged", verified=True, ok=True, next_step="done")
     except Exception as exc:
         status = getattr(getattr(exc, "resp", None), "status", None)
@@ -1034,8 +1091,13 @@ def apply_mutation_plan(client, plan, *, apply=False, approved_digest=None, rece
 
 def _check_table_intermediate(document, plan, stage, phase, objects):
     nodes = _nodes(_select(document, plan["tab_id"]))
-    expected = deepcopy(stage["after"])
-    at = stage["at"]
+    expected = _table_intermediate_expected(nodes, stage["after"], stage["at"], phase)
+    if _check(document, plan, expected, objects):
+        raise DocsEditError("Outside table content changed.")
+
+
+def _table_intermediate_expected(nodes, forecast, at, phase):
+    expected = deepcopy(forecast)
     if len(nodes) != len(expected) or nodes[at]["kind"] != "paragraph" or nodes[at]["text"] != "\n":
         raise DocsEditError("Unexpected table insertion structure.")
     # Styles are deliberately applied only after actual cell indices are read.
@@ -1050,5 +1112,4 @@ def _check_table_intermediate(document, plan, stage, phase, objects):
             if "".join(p["text"] for p in ac["paragraphs"]) != wanted:
                 raise DocsEditError("Unexpected table cell contents.")
     expected[at + 1] = _expected([actual])[0]
-    if _check(document, plan, expected, objects):
-        raise DocsEditError("Outside table content changed.")
+    return expected

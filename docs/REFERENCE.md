@@ -484,6 +484,31 @@ APIのUTF-16 indexは各段階の最新snapshotから内部解決し、利用者
 CLI保存形式は `{"schema_version":"docs-mutations/v1","mode":"dry_run","plan":...}`。
 Planは本文を含む。ハッシュは認証署名ではないため、承認済みdigestをPlanとは別に保持する。
 
+既定の `strict` は文書全体の revision と予想結果を照合する。同時編集がある文書では
+`docs_mutate plan --concurrency scoped` または `DocsClient.plan_mutations(..., concurrency="scoped")`
+を明示できる。モードは Plan の digest に含まれ、apply 時に切り替えることはできない。
+preview の `guarded_range` は対象本文ブロックと前後各1ブロックを含む。挿入では挿入位置の両隣、
+移動では移動元から移動先までの区間と両隣を保護する。セルの置換では表全体とその両隣、
+空段落の削除では前後の非空アンカーと、その間の空段落を保護する。
+同じ表の複数セルを編集するときは元の fingerprint を指定し、各バッチで直前までの予想結果に
+一致する表を特定して、行・列・段落と現在のインデックスを解決する。所属見出しと境界を照合し、
+候補が一意に再特定できない場合、対象・境界・名前付きスタイルが変わった場合は停止する。
+
+scoped では各バッチ直前に最新 snapshot を取得し、UTF-16 index を解決し直す。
+`requiredRevisionId` にその revision を指定するため、取得と書き込みの間に更新が入ると
+Docs がバッチ全体を拒否する。競合時にサーバーが変更を合成する `targetRevisionId` は使わない。
+拒否・partial・結果不明のときは Receipt を確認し、再適用は自動で行わない。
+表の挿入途中は、応答 revision と最初の読み戻しが一致した場合だけ、中間状態を次のバッチの基準にする。
+その読み戻しより前に別の編集が入ったときは、表の内部が誰に変更されたか判定できないため停止する。
+
+scoped の読み戻しでは対象と境界を検証し、範囲外の変化を失敗条件から分ける。
+Receipt の `outside_before_write` は承認時との差、`outside_during_readback` は直前の snapshot との差、
+`outside_scope_changes` は最終時点の承認済み Plan との差を、本文・文書コンテキスト・別タブの区分で返す。
+`outside_readback_state` でバッチ応答と同じ revision の変化か、より後の revision で観測した変化かを区別する。
+範囲外の差があるときは、どの編集者の変更かまでは特定できない。scoped の `verified` は対象範囲の確認を示す。
+見出しIDのない段落には不変の識別子がない。文面も境界も同一の範囲を同じ節に移し替えた場合の
+同一性までは保証できないため、そのような編集を並行して行う場合は `strict` を使う。
+
 対応操作（各操作の `id` は一意な英数字・ハイフン等）:
 - `insert_paragraphs`: `anchor`, `position=before|after`, `paragraphs`。各段落は文字列または
   `text/paragraph_style/text_style/bullet`。改行を含む本文は段落リストへ分ける。

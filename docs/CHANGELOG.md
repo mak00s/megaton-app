@@ -90,6 +90,10 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
   Add guarded deletion of body tables, standalone image paragraphs and blank
   paragraphs identified by surrounding anchors.
 
+- Add opt-in scoped concurrency to reviewed Docs mutation Plans. Recheck each
+  approved range and its boundaries before using the latest required revision,
+  and record outside-scope changes separately from scoped verification.
+
 - Preserve character styles and URL links when a reviewed Docs `replace_text`
   match fits inside one text run in a mixed-style paragraph. Show the resulting
   runs in the Plan and verify style and link preservation on readback.
