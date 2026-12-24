@@ -445,7 +445,7 @@ class DocsMutationPlan:
                 "write_status": "not_started", "plan": p, "summary": summary}
 
 
-def plan_mutations(document, *, operations, tab_id=None, concurrency="strict"):
+def plan_mutations(document, *, operations, tab_id=None, concurrency="scoped"):
     if concurrency not in ("strict", "scoped"):
         raise DocsEditError("Concurrency must be strict or scoped.")
     tab = _select(document, tab_id)
@@ -994,7 +994,7 @@ def apply_mutation_plan(client, plan, *, apply=False, approved_digest=None, rece
 
         docs_mutation_scope.preflight(fresh, p)
     else:
-        rebuilt = plan_mutations(fresh, operations=p["operations"], tab_id=p["tab_id"])
+        rebuilt = plan_mutations(fresh, operations=p["operations"], tab_id=p["tab_id"], concurrency="strict")
         if rebuilt.to_dict() != p:
             raise DocsEditError("Document, image or plan changed; plan and review again.")
     if p["assets"] and image_stager is None:

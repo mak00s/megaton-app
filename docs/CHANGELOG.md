@@ -90,9 +90,11 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
   Add guarded deletion of body tables, standalone image paragraphs and blank
   paragraphs identified by surrounding anchors.
 
-- Add opt-in scoped concurrency to reviewed Docs mutation Plans. Recheck each
-  approved range and its boundaries before using the latest required revision,
-  and record outside-scope changes separately from scoped verification.
+- Change the default for new Docs mutation Plans from strict to scoped concurrency.
+  Recheck each approved range and its boundaries before using the latest required
+  revision, and record outside-scope changes separately. Specify `--concurrency strict`
+  or `concurrency="strict"` when whole-document checking is required. Existing
+  strict Plans retain their original digest and apply and verify in strict mode.
 
 - Preserve character styles and URL links when a reviewed Docs `replace_text`
   match fits inside one text run in a mixed-style paragraph. Show the resulting

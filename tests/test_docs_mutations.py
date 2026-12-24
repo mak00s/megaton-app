@@ -67,7 +67,7 @@ def client_with(*snapshots, revisions=()):
 
 
 def plan_for(ops, doc=None):
-    return m.plan_mutations(doc or document(), operations=ops)
+    return m.plan_mutations(doc or document(), operations=ops, concurrency="strict")
 
 
 def insert_op():
@@ -91,7 +91,7 @@ def test_table_start_rejected_during_plan(kind, position):
         op.update(anchor=m.paragraph_anchor("Source"), destination=anchor)
     client, api = client_with(d)
     with pytest.raises(DocsEditError, match='table start.*position="before"'):
-        client.plan_mutations("doc1", operations=[op])
+        client.plan_mutations("doc1", operations=[op], concurrency="strict")
     api.batchUpdate.assert_not_called()
 
 
@@ -248,7 +248,7 @@ def test_nested_tabs_require_id_and_requests_use_selected_tab():
     d["tabs"][0]["childTabs"] = [child]
     with pytest.raises(DocsEditError, match="tab_id"):
         plan_for([insert_op()], d)
-    p = m.plan_mutations(d, operations=[insert_op()], tab_id="t.child").to_dict()
+    p = m.plan_mutations(d, operations=[insert_op()], tab_id="t.child", concurrency="strict").to_dict()
     reqs = m._compile(p["stages"][0], d, "t.child", "write")
     for req in reqs:
         value = next(iter(req.values()))
@@ -415,7 +415,8 @@ def test_cli_preview_no_auth_no_body_stdout(tmp_path, monkeypatch, capsys):
     auth.assert_not_called()
 
 
-def test_cli_get_multitab_and_plan_private_files(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("mode", [[], ["--concurrency", "strict"]])
+def test_cli_get_multitab_and_plan_private_files(tmp_path, monkeypatch, capsys, mode):
     d = document()
     d["tabs"].append(document(tab="t.second")["tabs"][0])
     client, api = client_with(d, d)
@@ -428,9 +429,16 @@ def test_cli_get_multitab_and_plan_private_files(tmp_path, monkeypatch, capsys):
     ops = tmp_path / "ops.json"
     ops.write_text(json.dumps([insert_op()]))
     saved = tmp_path / "plan.json"
-    assert cli.main([*prefix, "plan", "doc1", "--tab-id", "t.0", "--operations", str(ops), "--output", str(saved)]) == 0
+    assert cli.main([*prefix, "plan", "doc1", "--tab-id", "t.0", "--operations", str(ops),
+                     "--output", str(saved), *mode]) == 0
     assert "finding" not in capsys.readouterr().out
     assert saved.stat().st_mode & 0o777 == 0o600
+    payload = json.loads(saved.read_text())["plan"]
+    if mode:
+        assert payload == m.plan_mutations(d, operations=[insert_op()], tab_id="t.0",
+                                           concurrency="strict").to_dict()
+    else:
+        assert payload["concurrency"] == "scoped"
     api.batchUpdate.assert_not_called()
 
 
@@ -470,7 +478,7 @@ def test_schema_requests_are_valid_google_field_names():
 def test_child_tab_edits_do_not_mark_parent_changed(tmp_path):
     original = document(tab="t.parent")
     original["tabs"][0]["childTabs"] = [document()["tabs"][0]]
-    plan = m.plan_mutations(original, operations=[insert_op()], tab_id="t.0")
+    plan = m.plan_mutations(original, operations=[insert_op()], tab_id="t.0", concurrency="strict")
     after = deepcopy(original)
     after["revisionId"] = "r2"
     after["tabs"][0]["childTabs"] = [document([paragraph("Title", style="HEADING_1"),
@@ -868,7 +876,7 @@ def test_scoped_replacement_relocates_and_records_concurrent_changes(tmp_path):
     assert reread.verify_mutation_plan(plan, receipt=receipt)["outside_scope_changes"] == ["body"]
 
 
-def test_strict_default_does_not_accept_outside_concurrent_change(tmp_path):
+def test_explicit_strict_does_not_accept_outside_concurrent_change(tmp_path):
     fresh = concurrent_doc(intro="Changed", revision="r2")
     client, api = client_with(fresh)
     with pytest.raises(DocsEditError, match="review again"):
@@ -876,6 +884,39 @@ def test_strict_default_does_not_accept_outside_concurrent_change(tmp_path):
     api.batchUpdate.assert_not_called()
     assert "concurrency" not in concurrent_plan(concurrency="strict").to_dict()
     assert concurrent_plan().digest != concurrent_plan(concurrency="strict").digest
+
+
+def test_function_and_client_plan_default_to_scoped():
+    original = document()
+    operations = [insert_op()]
+    explicit = m.plan_mutations(original, operations=operations, concurrency="scoped")
+    assert explicit.to_dict()["concurrency"] == "scoped"
+    assert m.plan_mutations(original, operations=operations) == explicit
+    client, api = client_with(original)
+    assert client.plan_mutations("doc1", operations=operations) == explicit
+    api.batchUpdate.assert_not_called()
+
+
+def test_legacy_strict_plan_digest_apply_and_verify_are_unchanged(tmp_path):
+    original = document()
+    payload = m.plan_mutations(original, operations=[insert_op()], concurrency="strict").to_dict()
+    assert "concurrency" not in payload and "style_context" not in payload
+    assert payload["digest"] == "a6b1a5ff9b67838a17f4c8c082170a6f538d41e5d2f80127e5eb925dcf6fc9fa"
+    path = tmp_path / "legacy-plan.json"
+    path.write_text(json.dumps(payload))
+    loaded = m.DocsMutationPlan.from_dict(json.loads(path.read_text()))
+    blocks = [paragraph("Title", style="HEADING_1"), paragraph("Comment", style="HEADING_2"),
+              paragraph("😀 finding", bullet=True), paragraph("Analysis"), paragraph("")]
+    after = document(blocks, revision="r2")
+    client, api = client_with(original, original, after, revisions=["r2"])
+    receipt = apply(client, loaded, tmp_path)
+    assert receipt["verified"], receipt
+    assert api.batchUpdate.call_args.kwargs["body"]["writeControl"] == {"requiredRevisionId": "r1"}
+    blocks[-1] = paragraph("Outside edit")
+    reader, read_api = client_with(after, document(blocks, revision="r3"))
+    assert reader.verify_mutation_plan(loaded, receipt=receipt)["verified"]
+    assert not reader.verify_mutation_plan(loaded, receipt=receipt)["verified"]
+    read_api.batchUpdate.assert_not_called()
 
 
 @pytest.mark.parametrize("change", ["target", "neighbor", "section", "named_style", "ambiguous"])
@@ -1223,7 +1264,7 @@ def test_api_read_errors_never_expose_body():
     client, api = client_with()
     api.get.return_value.execute.side_effect = RuntimeError("secret token PRIVATE BODY")
     with pytest.raises(DocsEditError) as caught:
-        client.plan_mutations("doc1", operations=[insert_op()])
+        client.plan_mutations("doc1", operations=[insert_op()], concurrency="strict")
     assert "secret" not in str(caught.value) and "PRIVATE" not in str(caught.value)
 
 

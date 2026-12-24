@@ -188,7 +188,7 @@ class DocsClient:
     def plan(self, document_id: str, **kwargs) -> DocsEditPlan:
         return plan_edit(self.get(document_id), **kwargs)
 
-    def plan_mutations(self, document_id: str, *, operations, tab_id=None, concurrency="strict"):
+    def plan_mutations(self, document_id: str, *, operations, tab_id=None, concurrency="scoped"):
         """Plan report-body edits without writes; see docs_mutations for helpers."""
         from .docs_mutations import plan_mutations, _read_document
         return plan_mutations(_read_document(self, document_id), operations=operations,

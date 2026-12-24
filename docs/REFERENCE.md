@@ -484,9 +484,11 @@ APIのUTF-16 indexは各段階の最新snapshotから内部解決し、利用者
 CLI保存形式は `{"schema_version":"docs-mutations/v1","mode":"dry_run","plan":...}`。
 Planは本文を含む。ハッシュは認証署名ではないため、承認済みdigestをPlanとは別に保持する。
 
-既定の `strict` は文書全体の revision と予想結果を照合する。同時編集がある文書では
-`docs_mutate plan --concurrency scoped` または `DocsClient.plan_mutations(..., concurrency="scoped")`
-を明示できる。モードは Plan の digest に含まれ、apply 時に切り替えることはできない。
+新しい Plan の既定は `scoped`。文書全体の revision と予想結果を照合したい場合は
+`docs_mutate plan --concurrency strict` または `DocsClient.plan_mutations(..., concurrency="strict")`
+を指定する。モードは承認した Plan に固定され、apply 時に切り替えることはできない。
+`strict` は従来どおり `concurrency` 項目を持たず、同じ入力なら digest も変わらない。
+保存済みの旧形式の Plan は引き続き `strict` として apply・verify される。
 preview の `guarded_range` は対象本文ブロックと前後各1ブロックを含む。挿入では挿入位置の両隣、
 移動では移動元から移動先までの区間と両隣を保護する。セルの置換では表全体とその両隣、
 空段落の削除では前後の非空アンカーと、その間の空段落を保護する。
