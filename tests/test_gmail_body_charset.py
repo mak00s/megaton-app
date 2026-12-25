@@ -1,5 +1,7 @@
 import io
 import json
+import os
+import errno
 from pathlib import Path
 
 import pytest
@@ -47,6 +49,42 @@ def test_unverified_size_only_warns(mailbox, run, tmp_path, charset):
     row, _ = run("message", "--message-id", "m1", "--body-output", path)
     assert row["ok"] and row["warnings"] == ["body_size_unverified"]
     assert path.read_bytes() == TEXT.encode()
+
+
+@pytest.mark.parametrize(("declared", "encoded_as"), [
+    ("sjis", "cp932"), ("EUC-JP", "euc_jis_2004"),
+    ("iso-2022-jp", "iso2022_jp_2004"),
+])
+def test_japanese_charset_variant_matches_original_size(mailbox, run, tmp_path, declared, encoded_as):
+    text = "例①Ⅳ㈱"
+    payload = inline(text, charset=declared, original=encoded_as)
+    mailbox[1]["payload"] = payload
+    data = text.encode()
+    assert len(data) != payload["body"]["size"]
+    assert api._part_size_check(payload, data, inline_body=True) == "charset_variant"
+    path = tmp_path / "variant"
+    row, _ = run("message", "--message-id", "m1", "--body-output", path)
+    assert "warnings" not in row and path.read_bytes() == data
+    payload["body"]["size"] = 100
+    assert api._part_size_check(payload, data, inline_body=True) == "unverified"
+
+
+def test_private_file_fdopen_failure_closes_descriptor_and_removes_file(tmp_path, monkeypatch):
+    leaked = []
+
+    def fail_open(fd, mode):
+        leaked.append(fd)
+        raise OSError("fdopen failed")
+
+    path = tmp_path / "partial"
+    monkeypatch.setattr(cli.os, "fdopen", fail_open)
+    with pytest.raises(OSError, match="fdopen failed"):
+        cli._write_private(path, b"sample")
+    assert not path.exists()
+    assert len(leaked) == 1
+    with pytest.raises(OSError) as error:
+        os.fstat(leaked[0])
+    assert error.value.errno == errno.EBADF
 
 
 @pytest.mark.parametrize("external", [True, False])

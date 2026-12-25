@@ -172,6 +172,28 @@ def test_attachment_selector_validation(run, mailbox, tmp_path):
     assert not (tmp_path / "chosen").exists()
 
 
+@pytest.mark.parametrize("selector", ["--part-id", "--attachment-id", "--index", "--filename"])
+def test_attachment_with_empty_part_id_uses_index_or_filename(run, mailbox, tmp_path, selector):
+    users, message = mailbox
+    attachment = message["payload"]["parts"][2]
+    attachment["partId"] = ""
+    value = {"--part-id": "", "--attachment-id": "stale", "--index": "1",
+             "--filename": attachment["filename"]}[selector]
+    invalid = selector in {"--part-id", "--attachment-id"}
+    output = tmp_path / "chosen"
+    result, _ = run("attachment", "--message-id", "m1", selector, value, "--output", output,
+                    code=1 if invalid else 0)
+    download = users.messages.return_value.attachments.return_value.get
+    if invalid:
+        assert "--index" in result["next_action"] and "--filename" in result["next_action"]
+        assert "--part-id" not in result["next_action"]
+        download.assert_not_called()
+        assert not output.exists()
+    else:
+        download.assert_called_once()
+        assert output.read_bytes() == b"data"
+
+
 def test_duplicate_filename(run, mailbox, tmp_path):
     _, msg = mailbox
     msg["payload"]["parts"].append(part("text/plain", b"private-file", "report.pdf"))
