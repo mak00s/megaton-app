@@ -544,7 +544,7 @@ Receipt の `outside_before_write` は承認時との差、`outside_during_readb
   再現可能な書式のみ。mixed runs、特殊要素、末尾段落の削除・移動は拒否。
 - `style_paragraph`: `paragraph_style/text_style/bullet`。箇条書きはフラットなDISC preset。
   `scoped` では書式と箇条書きの指定を承認済みの Plan から取り、範囲は最新文書の対象段落で解決する。
-  `bullet: true` は箇条書きを作成し、`bullet: false` は解除する。
+  両モードとも `bullet: true` は対象段落の箇条書きを解除してから作り直し、`bullet: false` は解除だけを行う。
   本文段落の `paragraph_style.pageBreakBefore`（boolean）で段落前の改ページを指定できる。
   表内・ヘッダー・フッターの段落は対象外。
 - `insert_image`: `image_path/width_pt/height_pt`。ローカルPNG/JPEG、50MB未満・25MP以下。

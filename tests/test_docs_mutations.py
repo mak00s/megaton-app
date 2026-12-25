@@ -891,11 +891,28 @@ def test_scoped_style_paragraph_uses_reviewed_bullet_and_live_paragraph_bounds(t
     body = api.batchUpdate.call_args.kwargs["body"]
     assert body["writeControl"] == {"requiredRevisionId": "r2"}
     assert body["requests"] == [
+        {"deleteParagraphBullets": {"range": {"tabId": "t.0", "startIndex": 248, "endIndex": 251}}},
         {"updateTextStyle": {"range": {"tabId": "t.0", "startIndex": 248, "endIndex": 250},
                              "textStyle": {"bold": True}, "fields": "bold"}},
         {"createParagraphBullets": {"range": {"tabId": "t.0", "startIndex": 248, "endIndex": 251},
                                    "bulletPreset": "BULLET_DISC_CIRCLE_SQUARE"}},
     ]
+    assert_requests_match_strict(tmp_path, plan, latest, api, latest)
+
+
+def assert_requests_match_strict(tmp_path, scoped_plan, latest, scoped_api, *readbacks, replies=None, **kwargs):
+    payload = scoped_plan.to_dict()
+    strict = m.plan_mutations(latest, operations=payload["operations"], tab_id=payload["tab_id"], concurrency="strict")
+    client, api = client_with(latest, latest, *readbacks, revisions=["r3"])
+    if replies is not None:
+        api.batchUpdate.return_value.execute.side_effect = replies
+    strict_dir = tmp_path / "strict"
+    strict_dir.mkdir()
+    apply(client, strict, strict_dir, **kwargs)
+    scoped_batches = [call.kwargs["body"] for call in scoped_api.batchUpdate.call_args_list]
+    strict_batches = [call.kwargs["body"] for call in api.batchUpdate.call_args_list]
+    assert scoped_batches
+    assert scoped_batches == strict_batches, [op["operation"] for op in payload["operations"]]
 
 
 def request_positions(requests):
@@ -974,6 +991,7 @@ def test_scoped_paragraph_operations_send_only_live_ranges(tmp_path, kind):
         expected = [("deleteParagraphBullets", start, end), ("updateParagraphStyle", start, end),
                     ("updateTextStyle", start, end - 1)]
     assert request_positions(body["requests"]) == expected
+    assert_requests_match_strict(tmp_path, plan, latest, api, latest)
 
 
 def test_scoped_style_table_rows_targets_only_live_cells_in_selected_row(tmp_path):
@@ -999,6 +1017,7 @@ def test_scoped_style_table_rows_targets_only_live_cells_in_selected_row(tmp_pat
             expected.extend([(kind, para["startIndex"], para["endIndex"])
                              for kind in ("updateTextStyle", "updateParagraphStyle")])
     assert request_positions(body["requests"]) == expected
+    assert_requests_match_strict(tmp_path, plan, latest, api, latest)
 
 
 def test_explicit_strict_does_not_accept_outside_concurrent_change(tmp_path):
@@ -1114,7 +1133,8 @@ def test_scoped_refreshes_and_reindexes_each_operation(tmp_path):
         latest["tabs"][0]["documentTab"]["body"]["content"][-1]["startIndex"])
 
 
-def test_scoped_table_reindexes_each_batch_after_external_insertion(tmp_path):
+@pytest.mark.parametrize("shift_phase", ["values", "table"])
+def test_scoped_table_reindexes_each_batch_after_external_insertion(tmp_path, shift_phase):
     original = concurrent_doc()
     op = m.insert_table_after_anchor(m.paragraph_anchor("Original"), [["Cell"]], operation_id="report",
                                      column_widths_pt=[120], header_rows=[0])
@@ -1131,19 +1151,22 @@ def test_scoped_table_reindexes_each_batch_after_external_insertion(tmp_path):
         blocks[at:at] = [paragraph(""), block]
         return document(blocks, revision=revision)
 
-    created = with_table(content="", revision="r2")
-    before_values = with_table(content="", revision="r3", extra=True)
+    shifted_at_creation = shift_phase == "table"
+    latest = concurrent_doc(extra=True, revision="r2") if shifted_at_creation else original
+    created = with_table(content="", revision="r3" if shifted_at_creation else "r2", extra=shifted_at_creation)
+    before_values = created if shifted_at_creation else with_table(content="", revision="r3", extra=True)
     values = with_table(content="Cell", revision="r4", extra=True)
-    client, api = client_with(original, original, created, before_values, values, values,
-                              with_table(content="Cell", revision="r5", extra=True, styled=True), revisions=["r2", "r4", "r5"])
+    styled = with_table(content="Cell", revision="r5", extra=True, styled=True)
+    revisions = [created["revisionId"], "r4", "r5"]
+    client, api = client_with(original, latest, created, before_values, values, values, styled, revisions=revisions)
     receipt = apply(client, plan, tmp_path)
     assert receipt["verified"], receipt.get("reason")
-    assert [e["required_revision_id"] for e in receipt["stages"]] == ["r1", "r3", "r4"]
-    assert receipt["stages"][1]["outside_before_write"] == ["body"]
+    assert [e["required_revision_id"] for e in receipt["stages"]] == [latest["revisionId"], "r3", "r4"]
+    assert receipt["stages"][0 if shifted_at_creation else 1]["outside_before_write"] == ["body"]
     assert api.batchUpdate.call_count == 3
     create_body, values_body, styles_body = [call.kwargs["body"] for call in api.batchUpdate.call_args_list]
     assert request_positions(create_body["requests"]) == [
-        ("insertTable", original["tabs"][0]["documentTab"]["body"]["content"][5]["startIndex"])]
+        ("insertTable", latest["tabs"][0]["documentTab"]["body"]["content"][6 if shifted_at_creation else 5]["startIndex"])]
     empty_table = before_values["tabs"][0]["documentTab"]["body"]["content"][7]
     empty_cell = empty_table["table"]["tableRows"][0]["tableCells"][0]["content"][0]
     assert request_positions(values_body["requests"]) == [("insertText", empty_cell["startIndex"])]
@@ -1157,6 +1180,9 @@ def test_scoped_table_reindexes_each_batch_after_external_insertion(tmp_path):
         ("deleteParagraphBullets", *blank_bounds), ("updateParagraphStyle", *blank_bounds),
         ("updateTextStyle", *blank_bounds), ("updateTableColumnProperties", live_table["startIndex"]),
     ]
+    if shifted_at_creation:
+        assert_requests_match_strict(tmp_path, plan, latest, api, created, values, styled, replies=[
+            {"writeControl": {"requiredRevisionId": revision}} for revision in revisions])
 
 
 def test_scoped_table_stops_if_intermediate_snapshot_could_include_collaborator_changes(tmp_path):
@@ -1189,8 +1215,9 @@ def test_scoped_image_insert_verifies_new_object_and_outside_edit(tmp_path):
     objects = {"image1": {"inlineObjectProperties": {"embeddedObject": {"size": size}}}}
     after = document([*blocks[:6], image, *blocks[6:]], revision="r3", images=objects)
     client, api = client_with(original, edited, after)
-    api.batchUpdate.return_value.execute.side_effect = [{
-        "writeControl": {"requiredRevisionId": "r3"}, "replies": [{"insertInlineImage": {"objectId": "image1"}}]}]
+    replies = [{"writeControl": {"requiredRevisionId": "r3"},
+                "replies": [{"insertInlineImage": {"objectId": "image1"}}]}]
+    api.batchUpdate.return_value.execute.side_effect = replies
     stager = Mock()
     stager.stage.return_value = "https://example.test/chart.png"
     receipt = apply(client, plan, tmp_path, image_stager=stager)
@@ -1204,6 +1231,7 @@ def test_scoped_image_insert_verifies_new_object_and_outside_edit(tmp_path):
         ("updateParagraphStyle", start, start + 1), ("insertInlineImage", start),
     ]
     stager.cleanup.assert_called_once()
+    assert_requests_match_strict(tmp_path, plan, edited, api, after, replies=replies, image_stager=stager)
 
 
 def scoped_structural_doc(kind, *, result=False, change=None, extra=False, revision="r1"):
@@ -1279,6 +1307,7 @@ def test_scoped_structural_operations_allow_only_outside_edits(tmp_path, kind, c
                 ("insertText", start), ("updateTextStyle", start, start + 3),
                 ("deleteContentRange", start + 3, end + 2),
             ]
+        assert_requests_match_strict(tmp_path, plan, latest, api, after)
 
 
 @pytest.mark.parametrize("change", [None, "target", "neighbor"])
