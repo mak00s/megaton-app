@@ -67,7 +67,7 @@ def client_with(*snapshots, revisions=()):
 
 
 def plan_for(ops, doc=None):
-    return m.plan_mutations(doc or document(), operations=ops)
+    return m.plan_mutations(doc or document(), operations=ops, concurrency="strict")
 
 
 def insert_op():
@@ -91,7 +91,7 @@ def test_table_start_rejected_during_plan(kind, position):
         op.update(anchor=m.paragraph_anchor("Source"), destination=anchor)
     client, api = client_with(d)
     with pytest.raises(DocsEditError, match='table start.*position="before"'):
-        client.plan_mutations("doc1", operations=[op])
+        client.plan_mutations("doc1", operations=[op], concurrency="strict")
     api.batchUpdate.assert_not_called()
 
 
@@ -248,7 +248,7 @@ def test_nested_tabs_require_id_and_requests_use_selected_tab():
     d["tabs"][0]["childTabs"] = [child]
     with pytest.raises(DocsEditError, match="tab_id"):
         plan_for([insert_op()], d)
-    p = m.plan_mutations(d, operations=[insert_op()], tab_id="t.child").to_dict()
+    p = m.plan_mutations(d, operations=[insert_op()], tab_id="t.child", concurrency="strict").to_dict()
     reqs = m._compile(p["stages"][0], d, "t.child", "write")
     for req in reqs:
         value = next(iter(req.values()))
@@ -415,7 +415,8 @@ def test_cli_preview_no_auth_no_body_stdout(tmp_path, monkeypatch, capsys):
     auth.assert_not_called()
 
 
-def test_cli_get_multitab_and_plan_private_files(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("mode", [[], ["--concurrency", "strict"]])
+def test_cli_get_multitab_and_plan_private_files(tmp_path, monkeypatch, capsys, mode):
     d = document()
     d["tabs"].append(document(tab="t.second")["tabs"][0])
     client, api = client_with(d, d)
@@ -428,9 +429,16 @@ def test_cli_get_multitab_and_plan_private_files(tmp_path, monkeypatch, capsys):
     ops = tmp_path / "ops.json"
     ops.write_text(json.dumps([insert_op()]))
     saved = tmp_path / "plan.json"
-    assert cli.main([*prefix, "plan", "doc1", "--tab-id", "t.0", "--operations", str(ops), "--output", str(saved)]) == 0
+    assert cli.main([*prefix, "plan", "doc1", "--tab-id", "t.0", "--operations", str(ops),
+                     "--output", str(saved), *mode]) == 0
     assert "finding" not in capsys.readouterr().out
     assert saved.stat().st_mode & 0o777 == 0o600
+    payload = json.loads(saved.read_text())["plan"]
+    if mode:
+        assert payload == m.plan_mutations(d, operations=[insert_op()], tab_id="t.0",
+                                           concurrency="strict").to_dict()
+    else:
+        assert payload["concurrency"] == "scoped"
     api.batchUpdate.assert_not_called()
 
 
@@ -470,7 +478,7 @@ def test_schema_requests_are_valid_google_field_names():
 def test_child_tab_edits_do_not_mark_parent_changed(tmp_path):
     original = document(tab="t.parent")
     original["tabs"][0]["childTabs"] = [document()["tabs"][0]]
-    plan = m.plan_mutations(original, operations=[insert_op()], tab_id="t.0")
+    plan = m.plan_mutations(original, operations=[insert_op()], tab_id="t.0", concurrency="strict")
     after = deepcopy(original)
     after["revisionId"] = "r2"
     after["tabs"][0]["childTabs"] = [document([paragraph("Title", style="HEADING_1"),
@@ -831,6 +839,513 @@ def test_cell_edit_revision_conflict_does_not_write(tmp_path):
     api.batchUpdate.assert_not_called()
 
 
+def concurrent_doc(*, intro="Intro", target="Original", tail="Notes", revision="r1", extra=False):
+    blocks = [paragraph("Other section", style="HEADING_1"), paragraph(intro)]
+    if extra:
+        blocks.append(paragraph("An inserted paragraph 😀"))
+    return document([*blocks, paragraph("Reviewed section", style="HEADING_1"), paragraph("Before"),
+                     paragraph(target), paragraph("After"), paragraph("Later section", style="HEADING_1"),
+                     paragraph(tail)], revision=revision)
+
+
+def concurrent_plan(doc=None, *, concurrency="scoped"):
+    op = m.replace_text(m.paragraph_anchor("Original"), "Original", "Replacement", operation_id="edit")
+    return m.plan_mutations(doc or concurrent_doc(), operations=[op], concurrency=concurrency)
+
+
+def test_scoped_replacement_relocates_and_records_concurrent_changes(tmp_path):
+    plan = concurrent_plan()
+    assert plan.preview()["summary"][0]["guarded_range"] == [3, 6]
+    fresh = concurrent_doc(intro="Edited outside", extra=True, revision="r2")
+    after = concurrent_doc(intro="Edited outside", extra=True, target="Replacement",
+                           tail="Changed after the batch", revision="r4")
+    client, api = client_with(fresh, fresh, after, revisions=["r3"])
+    receipt = apply(client, plan, tmp_path)
+    assert receipt["verified"]
+    assert receipt["plan_digest"] == plan.digest
+    assert receipt["outside_scope_changes"] == ["body"]
+    entry = receipt["stages"][0]
+    assert entry["required_revision_id"] == "r2" and entry["readback_revision_id"] == "r4"
+    assert entry["outside_before_write"] == entry["outside_during_readback"] == ["body"]
+    assert entry["outside_readback_state"] == "changed_after_batch_revision"
+    body = api.batchUpdate.call_args.kwargs["body"]
+    assert body["writeControl"] == {"requiredRevisionId": "r2"}
+    block = fresh["tabs"][0]["documentTab"]["body"]["content"][5]
+    assert body["requests"][0]["insertText"]["location"]["index"] == block["startIndex"]
+    reread, _ = client_with(after)
+    assert reread.verify_mutation_plan(plan, receipt=receipt)["outside_scope_changes"] == ["body"]
+
+
+def test_scoped_style_paragraph_uses_reviewed_bullet_and_live_paragraph_bounds(tmp_path):
+    blocks = [paragraph("Other section", style="HEADING_1"), paragraph("Intro"),
+              paragraph("Reviewed section", style="HEADING_1"), paragraph("Before"),
+              paragraph("Hi"), paragraph("After"), paragraph("Later", style="HEADING_1"),
+              paragraph("A long paragraph by a collaborator here"), paragraph("")]
+    original = document(blocks)
+    latest = document([*blocks[:2], paragraph("x" * 200), paragraph("y"), *blocks[2:]], revision="r2")
+    op = {"id": "style", "operation": "style_paragraph", "anchor": m.paragraph_anchor("Hi"),
+          "text_style": {"bold": True}, "bullet": True}
+    plan = m.plan_mutations(original, operations=[op], concurrency="scoped")
+    client, api = client_with(original, latest, latest, revisions=["r3"])
+    apply(client, plan, tmp_path)
+    body = api.batchUpdate.call_args.kwargs["body"]
+    assert body["writeControl"] == {"requiredRevisionId": "r2"}
+    assert body["requests"] == [
+        {"deleteParagraphBullets": {"range": {"tabId": "t.0", "startIndex": 248, "endIndex": 251}}},
+        {"updateTextStyle": {"range": {"tabId": "t.0", "startIndex": 248, "endIndex": 250},
+                             "textStyle": {"bold": True}, "fields": "bold"}},
+        {"createParagraphBullets": {"range": {"tabId": "t.0", "startIndex": 248, "endIndex": 251},
+                                   "bulletPreset": "BULLET_DISC_CIRCLE_SQUARE"}},
+    ]
+    assert_requests_match_strict(tmp_path, plan, latest, api, latest)
+
+
+def assert_requests_match_strict(tmp_path, scoped_plan, latest, scoped_api, *readbacks, replies=None, **kwargs):
+    payload = scoped_plan.to_dict()
+    strict = m.plan_mutations(latest, operations=payload["operations"], tab_id=payload["tab_id"], concurrency="strict")
+    client, api = client_with(latest, latest, *readbacks, revisions=["r3"])
+    if replies is not None:
+        api.batchUpdate.return_value.execute.side_effect = replies
+    strict_dir = tmp_path / "strict"
+    strict_dir.mkdir()
+    apply(client, strict, strict_dir, **kwargs)
+    scoped_batches = [call.kwargs["body"] for call in scoped_api.batchUpdate.call_args_list]
+    strict_batches = [call.kwargs["body"] for call in api.batchUpdate.call_args_list]
+    assert scoped_batches
+    assert scoped_batches == strict_batches, [op["operation"] for op in payload["operations"]]
+
+
+def request_positions(requests):
+    result = []
+    for request in requests:
+        kind, spec = next(iter(request.items()))
+        if "range" in spec:
+            region = spec["range"]
+            assert region["tabId"] == "t.0"
+            result.append((kind, region["startIndex"], region["endIndex"]))
+        else:
+            location = spec.get("location") or spec.get("tableStartLocation")
+            if location is None:
+                cell = spec["tableRange"]["tableCellLocation"]
+                location = cell["tableStartLocation"]
+                assert spec["tableRange"]["rowSpan"] == spec["tableRange"]["columnSpan"] == 1
+                result.append((kind, location["index"], cell["rowIndex"], cell["columnIndex"]))
+            else:
+                result.append((kind, location["index"]))
+            assert location["tabId"] == "t.0"
+    return result
+
+
+@pytest.mark.parametrize("kind", ["insert_paragraphs", "delete_paragraphs", "replace_paragraphs",
+                                  "move_forward", "move_backward", "insert_text", "style_remove_bullet"])
+def test_scoped_paragraph_operations_send_only_live_ranges(tmp_path, kind):
+    operation_kind = "move_paragraphs" if kind.startswith("move_") else (
+        "style_paragraph" if kind == "style_remove_bullet" else kind)
+    blocks = [paragraph("Other", style="HEADING_1"), paragraph("Intro"),
+              paragraph("Reviewed", style="HEADING_1"), paragraph("Before"), paragraph("😀 target", bullet=kind == "style_remove_bullet"),
+              paragraph("Second"), paragraph("Destination"), paragraph("After"),
+              paragraph("Later", style="HEADING_1"), paragraph("Tail")]
+    original = document(blocks)
+    latest = document([*blocks[:2], paragraph("Other editor 😀"), *blocks[2:]], revision="r2")
+    op = {"operation": operation_kind, "id": "edit", "anchor": m.paragraph_anchor("😀 target")}
+    if kind in {"delete_paragraphs", "replace_paragraphs"}:
+        op["last"] = m.paragraph_anchor("Second")
+    if kind in {"insert_paragraphs", "replace_paragraphs"}:
+        op["paragraphs"] = [{"text": "New 😀", "text_style": {"bold": True}}]
+    if kind.startswith("move_"):
+        op["destination"] = m.paragraph_anchor("Destination" if kind == "move_forward" else "Before")
+        op["position"] = "after" if kind == "move_forward" else "before"
+    if kind == "insert_text":
+        op.update(match="target", text="small ", position="before")
+    if kind == "style_remove_bullet":
+        op.update(bullet=False, paragraph_style={"alignment": "CENTER"}, text_style={"italic": True})
+    plan = m.plan_mutations(original, operations=[op], concurrency="scoped")
+    client, api = client_with(original, latest, latest, revisions=["r3"])
+    apply(client, plan, tmp_path)
+    body = api.batchUpdate.call_args.kwargs["body"]
+    assert body["writeControl"] == {"requiredRevisionId": "r2"}
+    _, before, target, second, destination, following, *_ = latest["tabs"][0]["documentTab"]["body"]["content"][3:]
+    start, end = target["startIndex"], target["endIndex"]
+    if kind in {"delete_paragraphs", "replace_paragraphs"}:
+        expected = [("deleteContentRange", start, second["endIndex"])]
+    elif kind.startswith("move_"):
+        expected = [("deleteContentRange", start, end)]
+    else:
+        expected = []
+    if kind in {"insert_paragraphs", "replace_paragraphs", "move_forward", "move_backward"}:
+        if kind == "insert_paragraphs":
+            insert_at = second["startIndex"]
+        elif kind == "replace_paragraphs":
+            insert_at = start
+        elif kind == "move_forward":
+            assert destination["endIndex"] == following["startIndex"]
+            insert_at = following["startIndex"] - (end - start)
+        else:
+            insert_at = before["startIndex"]
+        insert_end = insert_at + (end - start if kind.startswith("move_") else 7)
+        expected += [("insertText", insert_at), ("deleteParagraphBullets", insert_at, insert_end),
+                     ("updateParagraphStyle", insert_at, insert_end), ("updateTextStyle", insert_at, insert_end)]
+    elif kind == "insert_text":
+        expected = [("insertText", start + 3)]
+    elif kind == "style_remove_bullet":
+        expected = [("deleteParagraphBullets", start, end), ("updateParagraphStyle", start, end),
+                    ("updateTextStyle", start, end - 1)]
+    assert request_positions(body["requests"]) == expected
+    assert_requests_match_strict(tmp_path, plan, latest, api, latest)
+
+
+def test_scoped_style_table_rows_targets_only_live_cells_in_selected_row(tmp_path):
+    blocks = concurrent_doc()["tabs"][0]["documentTab"]["body"]["content"]
+    target = table([["Unchanged", "Header"], ["😀 edited", "Right"]])
+    target["table"]["tableRows"][1]["tableCells"][0]["content"].append(paragraph("Second line"))
+    blocks[4] = target
+    original = document(blocks)
+    latest = document([*blocks[:2], paragraph("External 😀"), *blocks[2:]], revision="r2")
+    anchor = {"kind": "table", "fingerprint": m.get_normalized_outline(original)[4]["fingerprint"]}
+    op = m.style_table_rows(anchor, [1], operation_id="row", cell_style={"contentAlignment": "MIDDLE"},
+                            text_style={"bold": True}, alignment="CENTER")
+    plan = m.plan_mutations(original, operations=[op], concurrency="scoped")
+    client, api = client_with(original, latest, latest, revisions=["r3"])
+    apply(client, plan, tmp_path)
+    body = api.batchUpdate.call_args.kwargs["body"]
+    assert body["writeControl"] == {"requiredRevisionId": "r2"}
+    live_table = latest["tabs"][0]["documentTab"]["body"]["content"][5]
+    expected = []
+    for col, cell in enumerate(live_table["table"]["tableRows"][1]["tableCells"]):
+        expected.append(("updateTableCellStyle", live_table["startIndex"], 1, col))
+        for para in cell["content"]:
+            expected.extend([(kind, para["startIndex"], para["endIndex"])
+                             for kind in ("updateTextStyle", "updateParagraphStyle")])
+    assert request_positions(body["requests"]) == expected
+    assert_requests_match_strict(tmp_path, plan, latest, api, latest)
+
+
+def test_explicit_strict_does_not_accept_outside_concurrent_change(tmp_path):
+    fresh = concurrent_doc(intro="Changed", revision="r2")
+    client, api = client_with(fresh)
+    with pytest.raises(DocsEditError, match="review again"):
+        apply(client, concurrent_plan(concurrency="strict"), tmp_path)
+    api.batchUpdate.assert_not_called()
+    assert "concurrency" not in concurrent_plan(concurrency="strict").to_dict()
+    assert concurrent_plan().digest != concurrent_plan(concurrency="strict").digest
+
+
+def test_function_and_client_plan_default_to_scoped():
+    original = document()
+    operations = [insert_op()]
+    explicit = m.plan_mutations(original, operations=operations, concurrency="scoped")
+    assert explicit.to_dict()["concurrency"] == "scoped"
+    assert m.plan_mutations(original, operations=operations) == explicit
+    client, api = client_with(original)
+    assert client.plan_mutations("doc1", operations=operations) == explicit
+    api.batchUpdate.assert_not_called()
+
+
+def test_legacy_strict_plan_digest_apply_and_verify_are_unchanged(tmp_path):
+    original = document()
+    payload = m.plan_mutations(original, operations=[insert_op()], concurrency="strict").to_dict()
+    assert "concurrency" not in payload and "style_context" not in payload
+    assert payload["digest"] == "a6b1a5ff9b67838a17f4c8c082170a6f538d41e5d2f80127e5eb925dcf6fc9fa"
+    path = tmp_path / "legacy-plan.json"
+    path.write_text(json.dumps(payload))
+    loaded = m.DocsMutationPlan.from_dict(json.loads(path.read_text()))
+    blocks = [paragraph("Title", style="HEADING_1"), paragraph("Comment", style="HEADING_2"),
+              paragraph("😀 finding", bullet=True), paragraph("Analysis"), paragraph("")]
+    after = document(blocks, revision="r2")
+    client, api = client_with(original, original, after, revisions=["r2"])
+    receipt = apply(client, loaded, tmp_path)
+    assert receipt["verified"], receipt
+    assert api.batchUpdate.call_args.kwargs["body"]["writeControl"] == {"requiredRevisionId": "r1"}
+    blocks[-1] = paragraph("Outside edit")
+    reader, read_api = client_with(after, document(blocks, revision="r3"))
+    assert reader.verify_mutation_plan(loaded, receipt=receipt)["verified"]
+    assert not reader.verify_mutation_plan(loaded, receipt=receipt)["verified"]
+    read_api.batchUpdate.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["target", "neighbor", "section", "named_style", "ambiguous"])
+def test_scoped_conflict_after_preflight_stops_before_write(tmp_path, change):
+    original = concurrent_doc()
+    latest = concurrent_doc(target="Someone else's edit" if change == "target" else "Original", revision="r2")
+    tab = latest["tabs"][0]["documentTab"]
+    if change == "named_style":
+        tab["namedStyles"] = {"styles": [{"namedStyleType": "NORMAL_TEXT", "textStyle": {"bold": True}}]}
+    body = tab["body"]["content"]
+    if change == "neighbor":
+        body[3]["paragraph"]["elements"][0]["textRun"]["content"] = "Changed neighbor\n"
+    elif change == "section":
+        body[2]["paragraph"]["elements"][0]["textRun"]["content"] = "Changed heading\n"
+    elif change == "ambiguous":
+        body[6:6] = deepcopy(body[3:6])
+    client, api = client_with(original, latest)
+    receipt = apply(client, concurrent_plan(original), tmp_path)
+    assert not receipt["ok"] and receipt["write_status"] == "not_started"
+    api.batchUpdate.assert_not_called()
+
+
+def test_scoped_preflight_rejects_conflicting_target_without_receipt(tmp_path):
+    fresh = concurrent_doc(target="Other edit", revision="r2")
+    client, api = client_with(fresh)
+    with pytest.raises(DocsEditError):
+        apply(client, concurrent_plan(), tmp_path)
+    api.batchUpdate.assert_not_called()
+    assert not (tmp_path / "receipt.json").exists()
+
+
+def test_scoped_revision_race_is_rejected_without_retry(tmp_path):
+    class StaleRevision(Exception):
+        resp = Mock(status=400)
+
+    original = concurrent_doc()
+    client, api = client_with(original, original)
+    api.batchUpdate.return_value.execute.side_effect = StaleRevision("private error")
+    receipt = apply(client, concurrent_plan(), tmp_path)
+    assert receipt["write_status"] == "rejected" and not receipt["verified"]
+    assert receipt["stages"][0]["required_revision_id"] == "r1"
+    api.batchUpdate.return_value.execute.assert_called_once_with(num_retries=0)
+    assert "private error" not in json.dumps(receipt)
+
+
+def test_scoped_readback_rejects_changed_target_even_when_revision_moves(tmp_path):
+    original = concurrent_doc()
+    after = concurrent_doc(target="Another replacement", revision="r3")
+    client, api = client_with(original, original, after, revisions=["r2"])
+    receipt = apply(client, concurrent_plan(), tmp_path)
+    assert not receipt["verified"] and receipt["write_status"] == "partial"
+    assert receipt["stages"][0]["readback_revision_id"] == "r3"
+    api.batchUpdate.assert_called_once()
+
+
+def test_scoped_refreshes_and_reindexes_each_operation(tmp_path):
+    original = concurrent_doc()
+    ops = concurrent_plan().to_dict()["operations"] + [
+        m.replace_text(m.paragraph_anchor("Notes"), "Notes", "Summary", operation_id="notes")]
+    plan = m.plan_mutations(original, operations=ops, concurrency="scoped")
+    first = concurrent_doc(target="Replacement", revision="r2")
+    latest = concurrent_doc(target="Replacement", extra=True, revision="r3")
+    after = concurrent_doc(target="Replacement", extra=True, tail="Summary", revision="r4")
+    client, api = client_with(original, original, first, latest, after, revisions=["r2", "r4"])
+    receipt = apply(client, plan, tmp_path)
+    assert receipt["verified"]
+    assert [e["required_revision_id"] for e in receipt["stages"]] == ["r1", "r3"]
+    assert receipt["stages"][1]["outside_before_write"] == ["body"]
+    assert api.batchUpdate.call_args.kwargs["body"]["requests"][0]["insertText"]["location"]["index"] == (
+        latest["tabs"][0]["documentTab"]["body"]["content"][-1]["startIndex"])
+
+
+@pytest.mark.parametrize("shift_phase", ["values", "table"])
+def test_scoped_table_reindexes_each_batch_after_external_insertion(tmp_path, shift_phase):
+    original = concurrent_doc()
+    op = m.insert_table_after_anchor(m.paragraph_anchor("Original"), [["Cell"]], operation_id="report",
+                                     column_widths_pt=[120], header_rows=[0])
+    plan = m.plan_mutations(original, operations=[op], concurrency="scoped")
+
+    def with_table(*, content, revision, extra=False, styled=False):
+        doc = concurrent_doc(revision=revision, extra=extra)
+        blocks = doc["tabs"][0]["documentTab"]["body"]["content"]
+        at = 6 if extra else 5
+        block = table([[content]], styled=styled)
+        if styled:
+            block["table"]["tableStyle"]["tableColumnProperties"] = [
+                {"widthType": "FIXED_WIDTH", "width": {"magnitude": 120, "unit": "PT"}}]
+        blocks[at:at] = [paragraph(""), block]
+        return document(blocks, revision=revision)
+
+    shifted_at_creation = shift_phase == "table"
+    latest = concurrent_doc(extra=True, revision="r2") if shifted_at_creation else original
+    created = with_table(content="", revision="r3" if shifted_at_creation else "r2", extra=shifted_at_creation)
+    before_values = created if shifted_at_creation else with_table(content="", revision="r3", extra=True)
+    values = with_table(content="Cell", revision="r4", extra=True)
+    styled = with_table(content="Cell", revision="r5", extra=True, styled=True)
+    revisions = [created["revisionId"], "r4", "r5"]
+    client, api = client_with(original, latest, created, before_values, values, values, styled, revisions=revisions)
+    receipt = apply(client, plan, tmp_path)
+    assert receipt["verified"], receipt.get("reason")
+    assert [e["required_revision_id"] for e in receipt["stages"]] == [latest["revisionId"], "r3", "r4"]
+    assert receipt["stages"][0 if shifted_at_creation else 1]["outside_before_write"] == ["body"]
+    assert api.batchUpdate.call_count == 3
+    create_body, values_body, styles_body = [call.kwargs["body"] for call in api.batchUpdate.call_args_list]
+    assert request_positions(create_body["requests"]) == [
+        ("insertTable", latest["tabs"][0]["documentTab"]["body"]["content"][6 if shifted_at_creation else 5]["startIndex"])]
+    empty_table = before_values["tabs"][0]["documentTab"]["body"]["content"][7]
+    empty_cell = empty_table["table"]["tableRows"][0]["tableCells"][0]["content"][0]
+    assert request_positions(values_body["requests"]) == [("insertText", empty_cell["startIndex"])]
+    blank, live_table = values["tabs"][0]["documentTab"]["body"]["content"][6:8]
+    cell = live_table["table"]["tableRows"][0]["tableCells"][0]["content"][0]
+    bounds = cell["startIndex"], cell["endIndex"]
+    blank_bounds = blank["startIndex"], blank["endIndex"]
+    assert request_positions(styles_body["requests"]) == [
+        ("deleteParagraphBullets", *bounds), ("updateParagraphStyle", *bounds),
+        ("updateTextStyle", *bounds), ("updateTableCellStyle", live_table["startIndex"], 0, 0),
+        ("deleteParagraphBullets", *blank_bounds), ("updateParagraphStyle", *blank_bounds),
+        ("updateTextStyle", *blank_bounds), ("updateTableColumnProperties", live_table["startIndex"]),
+    ]
+    if shifted_at_creation:
+        assert_requests_match_strict(tmp_path, plan, latest, api, created, values, styled, replies=[
+            {"writeControl": {"requiredRevisionId": revision}} for revision in revisions])
+
+
+def test_scoped_table_stops_if_intermediate_snapshot_could_include_collaborator_changes(tmp_path):
+    original = concurrent_doc()
+    op = m.insert_table_after_anchor(m.paragraph_anchor("Original"), [["Cell"]], operation_id="report")
+    plan = m.plan_mutations(original, operations=[op], concurrency="scoped")
+    blocks = original["tabs"][0]["documentTab"]["body"]["content"]
+    after = document([*blocks[:5], paragraph(""), table([[""]]), *blocks[5:]], revision="r3")
+    client, api = client_with(original, original, after, revisions=["r2"])
+    receipt = apply(client, plan, tmp_path)
+    assert receipt["write_status"] == "partial" and not receipt["verified"]
+    assert "intermediate table readback" in receipt["reason"]
+    api.batchUpdate.assert_called_once()
+
+
+def test_scoped_image_insert_verifies_new_object_and_outside_edit(tmp_path):
+    from PIL import Image
+
+    path = tmp_path / "chart.png"
+    Image.new("RGB", (10, 10)).save(path)
+    original = concurrent_doc()
+    op = m.insert_image_after_anchor(m.paragraph_anchor("Original"), path,
+                                     width_pt=30, height_pt=20, operation_id="image")
+    plan = m.plan_mutations(original, operations=[op], concurrency="scoped")
+    edited = concurrent_doc(extra=True, revision="r2")
+    blocks = edited["tabs"][0]["documentTab"]["body"]["content"]
+    image = paragraph("")
+    image["paragraph"]["elements"].insert(0, {"inlineObjectElement": {"inlineObjectId": "image1"}})
+    size = {"width": {"magnitude": 30, "unit": "PT"}, "height": {"magnitude": 20, "unit": "PT"}}
+    objects = {"image1": {"inlineObjectProperties": {"embeddedObject": {"size": size}}}}
+    after = document([*blocks[:6], image, *blocks[6:]], revision="r3", images=objects)
+    client, api = client_with(original, edited, after)
+    replies = [{"writeControl": {"requiredRevisionId": "r3"},
+                "replies": [{"insertInlineImage": {"objectId": "image1"}}]}]
+    api.batchUpdate.return_value.execute.side_effect = replies
+    stager = Mock()
+    stager.stage.return_value = "https://example.test/chart.png"
+    receipt = apply(client, plan, tmp_path, image_stager=stager)
+    assert receipt["verified"], receipt.get("reason")
+    assert receipt["objects"] == {"image": "image1"} and receipt["outside_scope_changes"] == ["body"]
+    body = api.batchUpdate.call_args.kwargs["body"]
+    assert body["writeControl"] == {"requiredRevisionId": "r2"}
+    start = blocks[6]["startIndex"]
+    assert request_positions(body["requests"]) == [
+        ("insertText", start), ("deleteParagraphBullets", start, start + 1),
+        ("updateParagraphStyle", start, start + 1), ("insertInlineImage", start),
+    ]
+    stager.cleanup.assert_called_once()
+    assert_requests_match_strict(tmp_path, plan, edited, api, after, replies=replies, image_stager=stager)
+
+
+def scoped_structural_doc(kind, *, result=False, change=None, extra=False, revision="r1"):
+    text = "New" if result else "Conflicting text" if change == "target" else "Old"
+    if kind in {"paragraph", "bullet"}:
+        middle = [paragraph(text, bullet=kind == "bullet")]
+    elif kind == "cell":
+        middle = [table([[text, "Keep"]])]
+    elif kind == "table":
+        middle = [] if result else [table([[text]])]
+    elif kind == "image":
+        middle = [] if result else [standalone_image()]
+        if change == "target":
+            middle[0]["paragraph"]["elements"][0]["inlineObjectElement"]["inlineObjectId"] = "other"
+    else:
+        middle = [paragraph("", bold=True), paragraph("")]
+        if not result:
+            middle.insert(1, paragraph("New content" if change == "target" else ""))
+    blocks = concurrent_doc(extra=extra)["tabs"][0]["documentTab"]["body"]["content"]
+    index = 5 if extra else 4
+    if change == "neighbor":
+        blocks[index + 1] = paragraph("Changed neighbor")
+    blocks[index:index + 1] = middle
+    return document(blocks, revision=revision)
+
+
+def scoped_structural_plan(kind, doc):
+    fingerprint = m.get_normalized_outline(doc)[4]["fingerprint"]
+    options = {"operation_id": "edit"}
+    if kind in {"paragraph", "bullet", "cell"}:
+        anchor = m.table_cell_anchor(fingerprint, 0, 0) if kind == "cell" else m.paragraph_anchor("Old")
+        edit = m.replace_text(anchor, "Old", "New", **options)
+    elif kind == "table":
+        edit = m.delete_table(fingerprint, **options)
+    elif kind == "image":
+        edit = m.delete_image_paragraph("image1", **options)
+    else:
+        edit = m.delete_empty_paragraph(m.paragraph_anchor("Before"), m.paragraph_anchor("After"),
+                                        index=1, **options)
+    return m.plan_mutations(doc, operations=[edit], concurrency="scoped")
+
+
+@pytest.mark.parametrize("kind", ["paragraph", "cell", "bullet", "table", "image", "empty"])
+@pytest.mark.parametrize("change", [None, "target", "neighbor"])
+def test_scoped_structural_operations_allow_only_outside_edits(tmp_path, kind, change):
+    original = scoped_structural_doc(kind)
+    plan = scoped_structural_plan(kind, original)
+    if kind == "empty":
+        assert plan.preview()["summary"][0]["guarded_range"] == [3, 8]
+    latest = scoped_structural_doc(kind, extra=True, change=change, revision="r2")
+    after = scoped_structural_doc(kind, result=True, extra=True, revision="r3")
+    client, api = client_with(original, latest, after, revisions=["r3"])
+    receipt = apply(client, plan, tmp_path)
+    if change:
+        assert receipt["write_status"] == "not_started" and not receipt["verified"]
+        api.batchUpdate.assert_not_called()
+    else:
+        assert receipt["verified"], receipt.get("reason")
+        assert receipt["outside_scope_changes"] == ["body"]
+        body = api.batchUpdate.call_args.kwargs["body"]
+        assert body["writeControl"] == {"requiredRevisionId": "r2"}
+        blocks = latest["tabs"][0]["documentTab"]["body"]["content"]
+        if kind in {"table", "image", "empty"}:
+            block = blocks[6 if kind == "empty" else 5]
+            assert body["requests"] == [{"deleteContentRange": {"range": {
+                "tabId": "t.0", "startIndex": block["startIndex"], "endIndex": block["endIndex"]}}}]
+        else:
+            target = blocks[5]
+            if kind == "cell":
+                target = target["table"]["tableRows"][0]["tableCells"][0]["content"][0]
+            start, end = target["startIndex"], target["endIndex"]
+            assert request_positions(body["requests"]) == [
+                ("insertText", start), ("updateTextStyle", start, start + 3),
+                ("deleteContentRange", start + 3, end + 2),
+            ]
+        assert_requests_match_strict(tmp_path, plan, latest, api, after)
+
+
+@pytest.mark.parametrize("change", [None, "target", "neighbor"])
+def test_scoped_second_cell_resolves_revised_table_and_latest_indexes(tmp_path, change):
+    def make_doc(first, second, revision, *, extra=False, border="After"):
+        blocks = concurrent_doc(extra=extra)["tabs"][0]["documentTab"]["body"]["content"]
+        index = 5 if extra else 4
+        blocks[index:index + 2] = [table([[first, second]]), paragraph(border)]
+        return document(blocks, revision=revision)
+
+    original = make_doc("A", "B", "r1")
+    fingerprint = m.get_normalized_outline(original)[4]["fingerprint"]
+    plan = m.plan_mutations(original, concurrency="scoped", operations=[
+        m.replace_text(m.table_cell_anchor(fingerprint, 0, 0), "A", "First 😀", operation_id="first"),
+        m.replace_text(m.table_cell_anchor(fingerprint, 0, 1), "B", "Second", operation_id="second"),
+    ])
+    first = make_doc("First 😀", "B", "r2")
+    assert m.get_normalized_outline(first)[4]["fingerprint"] != fingerprint
+    latest = make_doc("First 😀", "Someone else" if change == "target" else "B", "r3", extra=True,
+                      border="Changed neighbor" if change == "neighbor" else "After")
+    after = make_doc("First 😀", "Second", "r4", extra=True)
+    client, api = client_with(original, original, first, latest, after, revisions=["r2", "r4"])
+    receipt = apply(client, plan, tmp_path)
+    if change:
+        assert not receipt["verified"] and receipt["write_status"] == "partial"
+        api.batchUpdate.assert_called_once()
+    else:
+        assert receipt["verified"], receipt.get("reason")
+        assert api.batchUpdate.call_count == 2
+        body = api.batchUpdate.call_args.kwargs["body"]
+        assert body["writeControl"] == {"requiredRevisionId": "r3"}
+        cell = latest["tabs"][0]["documentTab"]["body"]["content"][5]["table"]["tableRows"][0]["tableCells"][1]
+        start = cell["content"][0]["startIndex"]
+        assert request_positions(body["requests"]) == [
+            ("insertText", start), ("updateTextStyle", start, start + 6), ("deleteContentRange", start + 6, start + 7),
+        ]
+
+
 def test_inline_insert_and_overlapping_match_rejection():
     p = plan_for([{"id": "inline", "operation": "insert_text", "anchor": m.paragraph_anchor("Title"),
                    "text": " addition"}]).to_dict()
@@ -940,7 +1455,7 @@ def test_api_read_errors_never_expose_body():
     client, api = client_with()
     api.get.return_value.execute.side_effect = RuntimeError("secret token PRIVATE BODY")
     with pytest.raises(DocsEditError) as caught:
-        client.plan_mutations("doc1", operations=[insert_op()])
+        client.plan_mutations("doc1", operations=[insert_op()], concurrency="strict")
     assert "secret" not in str(caught.value) and "PRIVATE" not in str(caught.value)
 
 

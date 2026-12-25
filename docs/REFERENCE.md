@@ -484,6 +484,33 @@ APIのUTF-16 indexは各段階の最新snapshotから内部解決し、利用者
 CLI保存形式は `{"schema_version":"docs-mutations/v1","mode":"dry_run","plan":...}`。
 Planは本文を含む。ハッシュは認証署名ではないため、承認済みdigestをPlanとは別に保持する。
 
+新しい Plan の既定は `scoped`。文書全体の revision と予想結果を照合したい場合は
+`docs_mutate plan --concurrency strict` または `DocsClient.plan_mutations(..., concurrency="strict")`
+を指定する。モードは承認した Plan に固定され、apply 時に切り替えることはできない。
+`strict` は従来どおり `concurrency` 項目を持たず、同じ入力なら digest も変わらない。
+保存済みの旧形式の Plan は引き続き `strict` として apply・verify される。
+preview の `guarded_range` は対象本文ブロックと前後各1ブロックを含む。挿入では挿入位置の両隣、
+移動では移動元から移動先までの区間と両隣を保護する。セルの置換では表全体とその両隣、
+空段落の削除では前後の非空アンカーと、その間の空段落を保護する。
+同じ表の複数セルを編集するときは元の fingerprint を指定し、各バッチで直前までの予想結果に
+一致する表を特定して、行・列・段落と現在のインデックスを解決する。所属見出しと境界を照合し、
+候補が一意に再特定できない場合、対象・境界・名前付きスタイルが変わった場合は停止する。
+
+scoped では各バッチ直前に最新 snapshot を取得し、UTF-16 index を解決し直す。
+`requiredRevisionId` にその revision を指定するため、取得と書き込みの間に更新が入ると
+Docs がバッチ全体を拒否する。競合時にサーバーが変更を合成する `targetRevisionId` は使わない。
+拒否・partial・結果不明のときは Receipt を確認し、再適用は自動で行わない。
+表の挿入途中は、応答 revision と最初の読み戻しが一致した場合だけ、中間状態を次のバッチの基準にする。
+その読み戻しより前に別の編集が入ったときは、表の内部が誰に変更されたか判定できないため停止する。
+
+scoped の読み戻しでは対象と境界を検証し、範囲外の変化を失敗条件から分ける。
+Receipt の `outside_before_write` は承認時との差、`outside_during_readback` は直前の snapshot との差、
+`outside_scope_changes` は最終時点の承認済み Plan との差を、本文・文書コンテキスト・別タブの区分で返す。
+`outside_readback_state` でバッチ応答と同じ revision の変化か、より後の revision で観測した変化かを区別する。
+範囲外の差があるときは、どの編集者の変更かまでは特定できない。scoped の `verified` は対象範囲の確認を示す。
+見出しIDのない段落には不変の識別子がない。文面も境界も同一の範囲を同じ節に移し替えた場合の
+同一性までは保証できないため、そのような編集を並行して行う場合は `strict` を使う。
+
 対応操作（各操作の `id` は一意な英数字・ハイフン等）:
 - `insert_paragraphs`: `anchor`, `position=before|after`, `paragraphs`。各段落は文字列または
   `text/paragraph_style/text_style/bullet`。改行を含む本文は段落リストへ分ける。
@@ -516,6 +543,8 @@ Planは本文を含む。ハッシュは認証署名ではないため、承認�
 - `move_paragraphs`: `anchor/last/destination/position`。現在は非箇条書き・単一textRunの
   再現可能な書式のみ。mixed runs、特殊要素、末尾段落の削除・移動は拒否。
 - `style_paragraph`: `paragraph_style/text_style/bullet`。箇条書きはフラットなDISC preset。
+  `scoped` では書式と箇条書きの指定を承認済みの Plan から取り、範囲は最新文書の対象段落で解決する。
+  両モードとも `bullet: true` は対象段落の箇条書きを解除してから作り直し、`bullet: false` は解除だけを行う。
   本文段落の `paragraph_style.pageBreakBefore`（boolean）で段落前の改ページを指定できる。
   表内・ヘッダー・フッターの段落は対象外。
 - `insert_image`: `image_path/width_pt/height_pt`。ローカルPNG/JPEG、50MB未満・25MP以下。
