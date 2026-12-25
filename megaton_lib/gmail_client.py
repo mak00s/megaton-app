@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import codecs
 import json
 import hashlib
 import os
@@ -771,6 +772,27 @@ def _part_metadata(part):
     return meta
 
 
+def _japanese_variant_size(text: str, declared: str) -> int | None:
+    """Estimate the size of the two-byte Windows extensions, not the wire bytes."""
+    try:
+        if declared == "shift_jis":
+            return len(text.encode("cp932"))
+        if declared not in {"iso2022_jp", "euc_jp"}:
+            return None
+        normalized = []
+        for char in text:
+            try:
+                char.encode(declared)
+            except UnicodeEncodeError:
+                if len(char.encode("cp932")) != 2:
+                    return None
+                char = "〓"
+            normalized.append(char)
+        return len("".join(normalized).encode(declared))
+    except UnicodeEncodeError:
+        return None
+
+
 def _part_size_check(part, data: bytes, *, inline_body=False) -> str:
     """Gmail can return inline UTF-8 text with its original encoded size."""
     body = part["body"]
@@ -786,10 +808,17 @@ def _part_size_check(part, data: bytes, *, inline_body=False) -> str:
     charset = _part_metadata(part).get_content_charset()
     if charset:
         try:
-            if len(text.encode(charset)) == size:
+            declared = codecs.lookup(charset).name
+        except LookupError:
+            return "unverified"
+        try:
+            if len(text.encode(declared)) == size:
                 return "declared_charset"
         except (LookupError, ValueError):
             pass
+        variant_size = _japanese_variant_size(text, declared)
+        if variant_size is not None and variant_size == size:
+            return "charset_variant"
     return "unverified"
 
 
@@ -858,15 +887,22 @@ class MailView:
             raise GmailValidationError("Specify exactly one of --part-id, --index, --attachment-id or --filename")
         key, value = selected[0]
         matches = [part for part, info in self._attachment_entries() if info[key] == value]
-        if len(matches) != 1:
+        if len(matches) != 1 or (key == "part_id" and value == ""):
             raise AttachmentSelectionError(self.summary(), stale_id=attachment_id is not None and not matches)
         return matches[0]
 
 
 class AttachmentSelectionError(GmailValidationError):
     def __init__(self, summary, *, stale_id=False):
-        super().__init__("attachment_id は呼び出しごとに変わることがあります。--part-id か --filename を使ってください。"
-                         if stale_id else "Expected one matching attachment; check the attachment list")
+        missing_part_id = any(not item["part_id"] for item in summary["attachments"])
+        selector = "--index" if missing_part_id else "--part-id"
+        if stale_id:
+            message = f"attachment_id は呼び出しごとに変わることがあります。{selector} か --filename を使ってください。"
+        elif missing_part_id:
+            message = "Expected one matching attachment; check the attachment list and use --index or --filename"
+        else:
+            message = "Expected one matching attachment; check the attachment list"
+        super().__init__(message)
         self.summary = summary
 
 

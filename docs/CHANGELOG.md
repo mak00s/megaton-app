@@ -4,6 +4,13 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Check inline Japanese Gmail body sizes against CP932 for Shift_JIS and a
+  two-byte extension size estimate for ISO-2022-JP and EUC-JP before warning.
+  Keep strict size checks for attachments and guide users to
+  index or filename selection when a MIME part ID is empty.
+- Close the file descriptor and remove the incomplete Gmail export if opening
+  the output stream fails.
+
 - Todoist OAuth refresh now preserves the existing grant after a confirmed
   connection failure before transmission. Run again later without renewed
   consent when the error confirms no refresh request was sent.

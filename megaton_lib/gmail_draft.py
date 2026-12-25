@@ -140,11 +140,16 @@ def _attachments(args):
 def _write_private(path, data):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        with os.fdopen(fd, "wb") as output:
+        output = os.fdopen(fd, "wb")
+        fd = None
+        with output:
             output.write(data)
-    except OSError:
-        # Only remove an incomplete file after exclusive creation succeeded.
-        path.unlink(missing_ok=True)
+    except Exception:
+        try:
+            if fd is not None:
+                os.close(fd)
+        finally:
+            path.unlink(missing_ok=True)
         raise
 
 

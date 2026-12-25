@@ -790,7 +790,10 @@ HTML は未加工のため、信頼できない内容として扱う。
 
 パートのバイト数が Gmail の `body.size` と一致すれば、文字コードを検査せずに保存する。
 サイズが異なる場合に保存できるのは、本文として選んだ `attachmentId` のないパートが
-UTF-8 として読める場合だけ。宣言された文字コードに戻したバイト数で照合し、
+UTF-8 として読める場合だけ。宣言された文字コードに戻したバイト数で照合する。
+Shift_JIS は CP932 でも照合する。ISO-2022-JP と EUC-JP は、宣言どおりに符号化できない文字のうち
+CP932 でちょうど2バイトの文字だけを JIS X 0208 の文字に置き換え、文全体を再符号化してサイズを照合する。
+これは丸数字などを含む本文向けのサイズ照合で、半角カナなど他の差は扱わない。保存する本文は変換しない。
 一致しない場合や文字コードが不明・変換不能な場合は、元のバイト列を保存して
 そのメールの `warnings` に `body_size_unverified` を追加する。
 UTF-8 として読めなければ保存に失敗する。`attachment` ではテキストを含むすべての添付でサイズの一致が必要。
@@ -804,7 +807,7 @@ UTF-8 として読めなければ保存に失敗する。`attachment` ではテ�
 
 全コマンドの結果と一覧の各行に `thread_url`、`message_url` と `url`（スレッド優先）を追加。
 Gmail の `#all/<ID>` を使用し、下書き編集画面を直接開く保証はない。
-下書きの結果と drafts の各行には `draft_url_unverified`（`https://mail.google.com/mail/u/0/#drafts?compose=<下書きの message.id>`）も返す。この形式は実際の Gmail では未確認。
+下書きの結果と drafts の各行には `draft_url_unverified`（`https://mail.google.com/mail/u/0/#drafts?compose=<下書きの message.id>`）も返す。この形式は実際の Gmail では未確認で、対象の下書きを開ける保証はない。
 作成前のプレビューなど ID がない場合は null。`--url-authuser` を明示した場合だけ URL にアカウントを含める。
 
 #### Gmail CLI の監査ログ
