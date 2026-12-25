@@ -772,11 +772,25 @@ def _part_metadata(part):
     return meta
 
 
-_JAPANESE_CHARSET_VARIANTS = {
-    "shift_jis": ("cp932",),
-    "euc_jp": ("euc_jis_2004", "euc_jisx0213"),
-    "iso2022_jp": ("iso2022_jp_2004", "iso2022_jp_3", "iso2022_jp_ext"),
-}
+def _japanese_variant_size(text: str, declared: str) -> int | None:
+    """Estimate the size of the two-byte Windows extensions, not the wire bytes."""
+    try:
+        if declared == "shift_jis":
+            return len(text.encode("cp932"))
+        if declared not in {"iso2022_jp", "euc_jp"}:
+            return None
+        normalized = []
+        for char in text:
+            try:
+                char.encode(declared)
+            except UnicodeEncodeError:
+                if len(char.encode("cp932")) != 2:
+                    return None
+                char = "〓"
+            normalized.append(char)
+        return len("".join(normalized).encode(declared))
+    except UnicodeEncodeError:
+        return None
 
 
 def _part_size_check(part, data: bytes, *, inline_body=False) -> str:
@@ -797,13 +811,14 @@ def _part_size_check(part, data: bytes, *, inline_body=False) -> str:
             declared = codecs.lookup(charset).name
         except LookupError:
             return "unverified"
-        candidates = (declared, *_JAPANESE_CHARSET_VARIANTS.get(declared, ()))
-        for index, encoding in enumerate(candidates):
-            try:
-                if len(text.encode(encoding)) == size:
-                    return "charset_variant" if index else "declared_charset"
-            except (LookupError, ValueError):
-                continue
+        try:
+            if len(text.encode(declared)) == size:
+                return "declared_charset"
+        except (LookupError, ValueError):
+            pass
+        variant_size = _japanese_variant_size(text, declared)
+        if variant_size is not None and variant_size == size:
+            return "charset_variant"
     return "unverified"
 
 

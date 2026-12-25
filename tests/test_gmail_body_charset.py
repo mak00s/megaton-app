@@ -51,13 +51,9 @@ def test_unverified_size_only_warns(mailbox, run, tmp_path, charset):
     assert path.read_bytes() == TEXT.encode()
 
 
-@pytest.mark.parametrize(("declared", "encoded_as"), [
-    ("sjis", "cp932"), ("EUC-JP", "euc_jis_2004"),
-    ("iso-2022-jp", "iso2022_jp_2004"),
-])
-def test_japanese_charset_variant_matches_original_size(mailbox, run, tmp_path, declared, encoded_as):
+def test_shift_jis_variant_matches_original_size(mailbox, run, tmp_path):
     text = "例①Ⅳ㈱"
-    payload = inline(text, charset=declared, original=encoded_as)
+    payload = inline(text, charset="sjis", original="cp932")
     mailbox[1]["payload"] = payload
     data = text.encode()
     assert len(data) != payload["body"]["size"]
@@ -67,6 +63,31 @@ def test_japanese_charset_variant_matches_original_size(mailbox, run, tmp_path, 
     assert "warnings" not in row and path.read_bytes() == data
     payload["body"]["size"] = 100
     assert api._part_size_check(payload, data, inline_body=True) == "unverified"
+
+
+@pytest.mark.parametrize(("charset", "shift_bytes"), [("iso-2022-jp", 12), ("euc-jp", 0)])
+@pytest.mark.parametrize("size_delta", [-1, 0, 1])
+def test_two_byte_extensions_use_original_size(mailbox, run, tmp_path, charset, shift_bytes, size_delta):
+    data = "A①㈱～BⅣ髙C".encode()
+    payload = part("text/plain", data)
+    payload["headers"] = [{"name": "Content-Type", "value": f"text/plain; charset={charset}"}]
+    payload["body"]["size"] = 3 + 5 * 2 + shift_bytes + size_delta
+    assert payload["body"]["size"] != len(data)
+    mailbox[1]["payload"] = payload
+    path = tmp_path / "variant"
+    row, _ = run("message", "--message-id", "m1", "--body-output", path)
+    expected = "unverified" if size_delta else "charset_variant"
+    assert api._part_size_check(payload, data, inline_body=True) == expected
+    assert row.get("warnings", []) == (["body_size_unverified"] if size_delta else [])
+    assert path.read_bytes() == data
+
+
+@pytest.mark.parametrize(("charset", "text"), [
+    ("iso-2022-jp", "A①ｶB"), ("iso-2022-jp", "A①😀B"), ("euc-jp", "A①😀B"),
+])
+def test_two_byte_extensions_do_not_guess_unsupported_characters(charset, text):
+    declared = api.codecs.lookup(charset).name
+    assert api._japanese_variant_size(text, declared) is None
 
 
 def test_private_file_fdopen_failure_closes_descriptor_and_removes_file(tmp_path, monkeypatch):
