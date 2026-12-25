@@ -821,13 +821,13 @@ def _insert(tid, index, text):
     return {"insertText": {"location": {"tabId": tid, "index": index}, "text": text}}
 
 
-def _paragraph_requests(tid, start, paragraphs, *, insert=True, manage_bullets=True):
+def _paragraph_requests(tid, start, paragraphs, *, insert=True, manage_bullets=True, remove_bullets=True):
     requests = [_insert(tid, start, "".join(p["text"] for p in paragraphs))] if insert else []
     cursor = start
     for p in paragraphs:
         end = cursor + utf16_length(p["text"])
         rng = _range(tid, cursor, end)
-        if manage_bullets:
+        if manage_bullets and remove_bullets:
             requests.append({"deleteParagraphBullets": {"range": rng}})
         ps = p.get("paragraph_style", {})
         if ps:
@@ -859,10 +859,12 @@ def _compile(stage, document, tid, phase, image_uri=None):
             start = destination - (stop - start) if destination > stop else destination
         return requests + (_paragraph_requests(tid, start, stage["new"]) if stage["new"] else [])
     if kind == "style_paragraph":
-        target = {**stage["after"][i], "paragraph_style": stage["paragraph_patch"], "text_style": stage["text_patch"],
+        planned_index = stage.get("planned_index", i)
+        target = {**stage["after"][planned_index], "paragraph_style": stage["paragraph_patch"], "text_style": stage["text_patch"],
                   "text_style_mode": "patch"}
         return _paragraph_requests(tid, nodes[i]["start"], [target], insert=False,
-                                   manage_bullets=stage["change_bullets"])
+                                   manage_bullets=stage["change_bullets"],
+                                   remove_bullets="planned_index" not in stage or not target["bullet"])
     if kind == "replace_text":
         source = nodes[i]
         if "cell" in stage:

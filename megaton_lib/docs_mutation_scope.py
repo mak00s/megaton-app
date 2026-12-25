@@ -213,7 +213,7 @@ def prepare(document, plan, stage, operation, phase, objects, intermediate):
     live_span = _locate(baseline.nodes, span, live.nodes, objects)
     outside = _outside_changes(baseline, live, [span], [live_span], objects)
     shift = live_span[0] - window(stage)[0]
-    rebased = dict(stage)
+    rebased = {**stage, "planned_index": stage["index"]}
     for key in ("at", "destination", "index"):
         if key in stage:
             rebased[key] += shift

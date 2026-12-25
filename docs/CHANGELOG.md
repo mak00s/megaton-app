@@ -96,6 +96,9 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
   or `concurrency="strict"` when whole-document checking is required. Existing
   strict Plans retain their original digest and apply and verify in strict mode.
 
+- Fix scoped paragraph styling after preceding edits shift the target. Use the
+  reviewed style and bullet choice with the target paragraph's live position.
+
 - Preserve character styles and URL links when a reviewed Docs `replace_text`
   match fits inside one text run in a mixed-style paragraph. Show the resulting
   runs in the Plan and verify style and link preservation on readback.
