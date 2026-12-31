@@ -472,9 +472,39 @@ class _QuotedHTML(HTMLParser):
         return "".join(self.output) + "".join(f"</{tag}>" for tag in reversed(self.open_tags))
 
 
-def _source_bodies(message):
-    text = mime_body(message, ("plain",))
-    html = mime_body(message, ("html",))
+def _body_sections(message):
+    """Return ordered sections, each with at most one plain and one HTML part."""
+    mime = message.get_content_type()
+    kind = _part_kind(mime, message.get_filename(), message.get_content_disposition())
+    if kind == "attachment":
+        return []
+    if kind != "multipart":
+        return [{kind: message}]
+
+    sections = []
+    alternatives = {}
+    for child, related_file in _mime_children(message):
+        if related_file:
+            continue
+        child_sections = _body_sections(child)
+        if mime != "multipart/alternative":
+            sections.extend(child_sections)
+            continue
+        if child_sections:
+            if len(child_sections) != 1 or alternatives.keys() & child_sections[0].keys():
+                raise GmailValidationError("Ambiguous MIME alternatives; cannot quote safely")
+            alternatives.update(child_sections[0])
+
+    if mime == "multipart/alternative":
+        return [alternatives] if alternatives else []
+    if mime not in ("multipart/mixed", "multipart/related") and len(sections) > 1:
+        raise GmailValidationError("Unsupported MIME body layout; cannot quote safely")
+    return sections
+
+
+def _render_body_section(section):
+    text = section.get("plain")
+    html = section.get("html")
     plain = text.get_content().rstrip("\r\n") if text else ""
     if html is None:
         return plain, _plain_html(plain)
@@ -486,6 +516,15 @@ def _source_bodies(message):
             raise GmailValidationError("No visible text survived HTML filtering and no plain body is available")
         return plain, _plain_html(plain)
     return plain or _html_plain_text(fragment), fragment
+
+
+def _source_bodies(message):
+    plain_sections, html_sections = [], []
+    for section in _body_sections(message):
+        plain, html = _render_body_section(section)
+        plain_sections.append(plain)
+        html_sections.append(html)
+    return "\n\n".join(plain_sections), "<br><br>".join(html_sections)
 
 
 def _history(message, *, forward=False, locale="ja"):
