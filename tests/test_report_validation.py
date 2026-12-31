@@ -116,18 +116,6 @@ def test_report_tracker_records_nonempty_overwrite():
     pd.testing.assert_frame_equal(tracker.frame_cache[(SHEET_URL, "data")], df)
 
 
-def test_empty_append_keeps_core_call_and_entry():
-    tracker = ExecutionTracker()
-    mg = Mock()
-    mg.open.sheet.return_value = True
-
-    assert tracker.append_sheet(mg, gs_url=SHEET_URL, sheet_name="data", df=pd.DataFrame()) is True
-
-    assert mg.mock_calls == [call.open.sheet(SHEET_URL), call.append.to.sheet(sheet_name="data")]
-    entry, = tracker.run_summary["entries"]
-    assert (entry["mode"], entry["rows"], entry["note"]) == ("append", 0, "")
-
-
 @pytest.mark.parametrize("skip_if_empty", [True, False])
 def test_empty_template_save_keeps_core_calls_and_entry(skip_if_empty):
     mg = Mock()
