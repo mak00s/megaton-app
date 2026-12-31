@@ -424,7 +424,7 @@ Failure:
 
 全メソッドは `write_enabled=False` 時にスキップし、run summary に `mode="skipped_write"` として記録する。
 
-読み取りは `tracker.read_sheet_df(mg, gs_url, sheet_name, *, strict=False)`。`strict=True` の場合は読み取りエラーをそのまま送出し、`False`（既定）の場合は警告を出して空 DataFrame を返す。累積シートで既存データを失いたくない処理では `strict=True` を使う。
+読み取りは `tracker.read_sheet_df(mg, gs_url, sheet_name, *, strict=True)`。既定（`strict=True`）では読み取りエラーをそのまま送出する。`strict=False` を明示した場合は警告を出して空 DataFrame を返す。正常に読めて行がないシートは、どちらの場合も空 DataFrame を返す。`ReportRun.read_sheet_df` はキーワード引数をそのまま渡すので、同じ既定になる。
 
 ### Google Docs Edits
 

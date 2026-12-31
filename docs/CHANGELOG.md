@@ -17,6 +17,10 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
   `collect_site_frames_with_outcome()` for per-site failure details and counts.
   A blank property cell that pandas reads as `NaN` now counts as a missing
   property and is skipped instead of being attempted and failing.
+
+- **Behavior change** — `ExecutionTracker.read_sheet_df` and `ReportRun.read_sheet_df`
+  now propagate read errors by default. Pass `strict=False` to restore the warning
+  and empty DataFrame on failure.
 - Check inline Japanese Gmail body sizes against CP932 for Shift_JIS and a
   two-byte extension size estimate for ISO-2022-JP and EUC-JP before warning.
   Keep strict size checks for attachments and guide users to
