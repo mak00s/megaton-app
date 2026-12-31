@@ -26,6 +26,8 @@ def main(argv=None):
         sub.add_argument("--output", required=True, type=Path, help="New private snapshot/plan file")
         if name == "plan":
             sub.add_argument("--operations", required=True, type=Path, help="Reviewed operation list JSON")
+            sub.add_argument("--concurrency", choices=("strict", "scoped"), default="scoped",
+                             help="strict checks the whole document; scoped allows outside edits (default: scoped)")
     for name in ("apply", "verify"):
         sub = commands.add_parser(name)
         sub.add_argument("--plan", required=True, type=Path)
@@ -58,7 +60,8 @@ def main(argv=None):
                 result = {"ok": True, "write_status": "not_started"}
             elif args.command == "plan":
                 plan = client.plan_mutations(args.document_id, tab_id=args.tab_id,
-                                             operations=json.loads(args.operations.read_text()))
+                                             operations=json.loads(args.operations.read_text()),
+                                             concurrency=args.concurrency)
                 create_receipt(args.output, plan.preview())
                 result = {"ok": True, "write_status": "not_started", "digest": plan.digest,
                           "summary": plan.preview()["summary"]}

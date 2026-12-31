@@ -237,49 +237,60 @@ Receiptも秘密情報としてGit対象外にする。`partial/unknown` は自�
 オフラインfixtureはAPIリクエスト・構造検証の証拠であり、実文書の見た目や画像の取得成功を
 保証しない。本番移行前に、承認済み検証用文書で上記手順と旧出力の比較を実施する。
 
-### Gmailの下書き専用操作
+### Gmail の検索・下書き・ラベル操作
 
 返信はCLI・Python APIとも全員返信が既定。元To/CCを継承し、自分と重複宛先を除外する。
 Reply-To（なければFrom）のみに返信する場合はCLIで `--sender-only`、Pythonで
 `reply_all=False` を指定する。BCCは継承しない。保存前にpreviewのTo/CCを確認する。
 
-CLIは `python -m megaton_lib.gmail_draft`。送信機能はなく、下書き操作までで停止する。
+CLI は `python -m megaton_lib.gmail_draft`。送信機能はない。次の例は読み取りまたはプレビュー。
+
+```bash
+python -m megaton_lib.gmail_draft search --account reader@example.com --query "from:author@example.com"
+python -m megaton_lib.gmail_draft forward --account reader@example.com --message-id MESSAGE_ID --to other@example.com
+python -m megaton_lib.gmail_draft labels --account reader@example.com
+python -m megaton_lib.gmail_draft label --account reader@example.com --message-id MESSAGE_ID --star
+```
+
+`message --body-output` と `thread --body-output-dir` は、サイズが一致すれば文字コードを検査せず、
+Gmail が返したバイト列をそのまま保存する。サイズが異なる場合は UTF-8 として読めるインライン本文だけを保存する。
+HTML 内の文字コード宣言は書き換えない。
+スレッドの一部で保存に失敗しても、成功したファイルは残る。終了コードが 1 の場合は
+`failed_message_ids` と各行の `errors` を確認し、必要なメールだけを `message` で新しいファイルに保存する。
+
+転送は新しい下書きを作り、元の添付を引き継ぐ。外す場合は `--no-attachments` を使う。
+ラベル変更は 1 メッセージまたは 1 スレッドを対象とする。変更予定を確認し、承認された操作だけに `--apply` を付ける。
+結果の `url` でスレッドまたはメッセージを確認できる。`draft_url_unverified` は下書きを直接開くための未確認の URL。
+`--url-authuser` を付けるとアカウントのメールアドレスが URL に含まれる。
+
+`MEGATON_GMAIL_SIGNATURE` または `--expect-signature` を指定すると、引用を除いた末尾付近に署名がなければ警告する。未設定なら `signature_check=not_configured`。
+操作ログは既定で `~/.local/state/megaton/gmail-audit.jsonl` に追記する。
+`MEGATON_GMAIL_AUDIT_LOG` で保存先を変更できる。本文は含まないが宛先・件名・検索式を含むため非公開で保管する。
+書き込み前の記録に失敗すると操作を中止する。詳しくは [Gmail の仕様](REFERENCE.md#gmail-draft-helpers) を参照。
+
 AIエージェントの手段選択・認証ルールは [AGENTS.md](../AGENTS.md#11-gmail-drafts) を参照。
 
-この環境での標準アカウントは `user@example.com` のユーザーOAuth。アドレスはライブラリに
-固定せず環境設定で指定し、実際の認証先と照合する。GA/GSC用サービスアカウントは使わない。
+`--account` で指定した既存のユーザー OAuth アカウントと、実際の認証先を照合する。GA/GSC用サービスアカウントは使わない。
 Gmailへのサービスアカウントアクセスには別途ドメイン全体の委任等が必要だが、この実装では
 サポートせず拒否する。`GOOGLE_APPLICATION_CREDENTIALS` / ADCへもフォールバックしない。
 
-`create/get/update/verify` は `gmail.compose` のみで利用できる。
-`reply`用tokenには `gmail.readonly` と `gmail.compose`、または既存の `gmail.modify` が必要。
+`create/update` には `gmail.compose` が必要。`drafts/get/verify` は `gmail.compose` または `gmail.readonly` で利用できる。
+検索には `gmail.readonly`、ラベル変更には `gmail.modify` が必要。
+`reply` と `forward` 用の token には `gmail.readonly` と `gmail.compose`、または既存の `gmail.modify` が必要。
 既存tokenは保存されたscopeのままrefreshし、操作に必要な権限を満たすか検証する。
 新規認可は引き続き最小scopeを推奨し、既存tokenの権限拡大や書き換えは行わない。
-新規送付用のcompose-only token
-がある場合、scope名を環境変数やJSONに追記しても権限は増えない。ユーザーがOAuth認可を行う。
-既存tokenを残すには、別のtokenパスで明示的に初回認可する（この操作はブラウザを開く）。
-
-```python
-from pathlib import Path
-from megaton_lib.gmail_client import authorize, SCOPES_REPLY
-
-authorize(Path("credentials/gmail_oauth_client.json"),
-          Path("credentials/gmail_reply_token.json"), SCOPES_REPLY,
-          expected_email="user@example.com")
-```
+権限が不足した場合は自動で再認可せず、必要な scope を確認する。
+以下では既存の認証ストアを利用する。従来の `GMAIL_DRAFT_TOKEN_PATH` と `GMAIL_DRAFT_EXPECTED_EMAIL` の組み合わせも利用できる。
 
 ```bash
-export GMAIL_DRAFT_TOKEN_PATH="$PWD/credentials/gmail_reply_token.json"
-export GMAIL_DRAFT_EXPECTED_EMAIL=user@example.com
-
 # 元メールはGmailのmessage IDで指定。previewは下書きを書かない。
-python -m megaton_lib.gmail_draft reply --message-id MESSAGE_ID \
+python -m megaton_lib.gmail_draft reply --account reader@example.com --message-id MESSAGE_ID \
   --reply-all --body-file output/reply.txt --attach output/report.pdf
 
 # 予定を確認した後、同じコマンドに --apply を付けて作成・再取得検証。
 # 既存下書きは先に取得してfingerprintを確認する。
-python -m megaton_lib.gmail_draft get --draft-id DRAFT_ID
-python -m megaton_lib.gmail_draft update --draft-id DRAFT_ID \
+python -m megaton_lib.gmail_draft get --account reader@example.com --draft-id DRAFT_ID
+python -m megaton_lib.gmail_draft update --account reader@example.com --draft-id DRAFT_ID \
   --expected-fingerprint FINGERPRINT --attach output/revised.pdf
 ```
 
@@ -332,7 +343,8 @@ python -m megaton_lib.gmail_draft verify --account reader@example.com --draft-id
 [Todoist Consumer Runbook](todoist.md) を参照する。
 
 対象の選択、タスク文言、期限、仕事の完了条件は呼び出し元で決める。
-`TODOIST_TOKEN`に個人API tokenを明示設定する（Git・チャット・ログに貼らない）。
+個人 API トークンの `TODOIST_TOKEN` または [OAuth ファイル](todoist.md#oauth-file)の
+`TODOIST_TOKEN_FILE` の一方だけを指定する。秘密は Git・チャット・ログに貼らない。
 操作一覧は `python -m megaton_lib.todoist_tasks --help`。
 
 ```bash
@@ -1173,6 +1185,8 @@ The keyed workflow runs only after a push to `main`. It uses the pushed SHA
 and the key from the `repository-hygiene` environment to scan published
 history. **Keyed repository hygiene result** reports the scan outcome on the
 push. It is unavailable on PRs, so do not configure it as a required PR check.
+**Keyed repository hygiene alert** opens a public issue for the repository owner
+when the keyed scan job does not succeed. Keep scan findings out of the issue.
 Use the default output of the local checker to see finding details. The
 key-free tag job checks whether a tag points into `main` history.
 See the [owner rollout procedure](hygiene-keyed-rollout.md).

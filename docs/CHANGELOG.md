@@ -8,6 +8,89 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
   `empty_dataframe` and `rows: null`. The megaton call and return value stay the same.
   Behavior change: the empty table is no longer cached for validation, so a later
   `open_sheet_df` in the same run returns the rows still on the sheet instead of an empty table.
+- Check inline Japanese Gmail body sizes against CP932 for Shift_JIS and a
+  two-byte extension size estimate for ISO-2022-JP and EUC-JP before warning.
+  Keep strict size checks for attachments and guide users to
+  index or filename selection when a MIME part ID is empty.
+- Close the file descriptor and remove the incomplete Gmail export if opening
+  the output stream fails.
+
+- Todoist OAuth refresh now preserves the existing grant after a confirmed
+  connection failure before transmission. Run again later without renewed
+  consent when the error confirms no refresh request was sent.
+
+- Todoist now supports a private rotating OAuth file via `TODOIST_TOKEN_FILE`.
+  Use `todoist_auth init` for authorization and `status` for offline checks.
+  Interrupted refreshes block token reuse. Existing personal tokens still work.
+  The token directory requires mode `0700`. A failed pre-write refresh
+  leaves the task Receipt path available. If authorization succeeds but
+  verification or saving fails, `init` explains how to recover safely.
+
+- Gmail message and thread exports preserve the original bytes when sizes
+  match. Only inline bodies that decode as UTF-8 can pass a size mismatch.
+  An unexplained difference produces a warning. Attachments still require
+  an exact size match.
+- Gmail thread exports keep successful files after a per-message failure,
+  list the failed message IDs and exit with status 1. After an authentication
+  failure, exports continue with bodies already available locally.
+
+- Add [Calendar](calendar.md) and [Drive](drive.md) reads and guarded personal
+  writes with previews, one-shot apply and readback verification.
+
+- Todoist now checks the audit log before all writes, including create,
+  complete, rename and restore-occurrence. An unwritable log blocks the POST.
+  Check that the current user owns the log directory (default
+  `~/.local/state/megaton`, mode `0700`) and log file (mode `0600`).
+- Todoist complete now refuses tasks assigned by another user to avoid
+  notifying the assigner. Label edits require existing personal labels
+  for additions and labels already on the task for removals.
+- Todoist update and label check project privacy at preview and apply,
+  require full options and `.json` Receipts, and verify due edits against
+  the POST response. Clearing dates and editing recurring dates are unsupported.
+
+- Add Todoist project and completion listings, reviewed private task edits
+  and label changes. Audit write attempts and verification results alongside
+  the existing private Receipts.
+
+- Share operation checks, private audit logging and one-shot Google API
+  writes across service adapters. Gmail audit records now include `service`.
+  Set `MEGATON_AUDIT_DIR` to choose a shared audit directory.
+
+- Select Gmail attachments by stable MIME part ID or zero-based index.
+  Add `Re: ` to new replies unless already present, and prefer `MEGATON_MACHINE`
+  or the local macOS name for the audit log hostname.
+
+- Preserve Gmail reply and forward text when HTML omits the head end tag.
+  Fall back to plain text or stop if filtering removes all visible text.
+  Use the selected multipart/related root so related files stay out of the body.
+
+- Prevent automatic Gmail write replays after disconnects. Exclude named
+  inline attachments from quoted, forwarded and exported bodies, filter
+  HTML in message history and flag unexpected label changes on readback.
+
+- Add `draft_url_unverified` to Gmail draft results and report
+  `signature_check` as `not_configured`, `ok` or `missing` when composing drafts.
+
+- Add optional quoted replies, HTML composition, signature warnings and
+  forwarding to Gmail drafts. List existing labels and preview or apply
+  changes to one message or thread with readback and per-message undo commands.
+
+- Add Gmail CLI search, message, thread, attachment and draft listing commands,
+  private body and attachment exports, optional account-aware Gmail links and
+  a private JSONL audit log. Draft writes require a successful audit entry
+  before applying unless logging is explicitly disabled.
+
+- Add `megaton_lib.page_ledger` for shared page metadata, manual report ordering
+  and language-specific views. Reports read displayed strings and never
+  rewrite cells entered by people. Saves require the original snapshot,
+  recheck the sheet and write only appended rows and empty cells using
+  `RAW`. Use `create_page_ledger` to initialize a missing or empty sheet.
+- Fix `tracker.append_sheet` to append the supplied DataFrame instead of
+  implicitly using `mg.report.data`. An empty DataFrame or `None` now returns
+  `False` without opening the spreadsheet or recording an append.
+
+- Open a public issue for the repository owner when the keyed hygiene scan job
+  on `main` does not succeed. The issue contains run metadata only.
 - Run keyed CI only after pushes to `main`. Its result job succeeds only when
   the keyed scan succeeds. Tag ancestry checks run without a key.
   Pre-push fetches the published main checker before scanning.
@@ -17,6 +100,16 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 - Extend reviewed Docs replacements to existing table cells and list paragraphs.
   Add guarded deletion of body tables, standalone image paragraphs and blank
   paragraphs identified by surrounding anchors.
+
+- Change the default for new Docs mutation Plans from strict to scoped concurrency.
+  Recheck each approved range and its boundaries before using the latest required
+  revision, and record outside-scope changes separately. Specify `--concurrency strict`
+  or `concurrency="strict"` when whole-document checking is required. Existing
+  strict Plans retain their original digest and apply and verify in strict mode.
+
+- Fix scoped paragraph styling after preceding edits shift the target. Use the
+  reviewed style and bullet choice with the target paragraph's live position,
+  and send the same requests as a strict Plan built from that live document.
 
 - Preserve character styles and URL links when a reviewed Docs `replace_text`
   match fits inside one text run in a mixed-style paragraph. Show the resulting

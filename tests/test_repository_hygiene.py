@@ -691,7 +691,9 @@ def test_keyed_workflow_only_loads_trusted_code():
         assert reference not in source
     assert workflow["permissions"] == {"contents": "read"}
     assert workflow["env"] == {"GIT_NO_REPLACE_OBJECTS": "1"}
-    assert set(workflow["jobs"]) == {"repository-hygiene-keyed", "repository-hygiene-result"}
+    assert set(workflow["jobs"]) == {
+        "repository-hygiene-keyed", "repository-hygiene-result", "repository-hygiene-alert",
+    }
     job = workflow["jobs"]["repository-hygiene-keyed"]
     assert "permissions" not in job
     assert job["environment"] == "repository-hygiene"
@@ -741,6 +743,87 @@ def test_keyed_result_requires_success(result, exit_code):
     assert step["env"] == {"KEYED_RESULT": "${{ needs.repository-hygiene-keyed.result }}"}
     outcome = subprocess.run(["sh", "-c", step["run"]], env={**os.environ, "KEYED_RESULT": result})
     assert outcome.returncode == exit_code
+
+
+def test_keyed_alert_workflow_uses_only_issue_permissions():
+    source, workflow = _workflow("hygiene-keyed.yml")
+    job = workflow["jobs"]["repository-hygiene-alert"]
+    assert job["name"] == "Keyed repository hygiene alert"
+    assert job["needs"] == "repository-hygiene-keyed"
+    assert job["if"] == "always() && needs.repository-hygiene-keyed.result != 'success'"
+    assert job["permissions"] == {"issues": "write"}
+    assert "environment" not in job
+    step, = job["steps"]
+    assert "uses" not in step
+    assert "${{" not in step["run"]
+    assert source.count("secrets.") == 1
+    assert step["shell"] == "bash"
+    assert step["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "GH_REPO": "${{ github.repository }}",
+        "OWNER": "${{ github.repository_owner }}",
+        "KEYED_RESULT": "${{ needs.repository-hygiene-keyed.result }}",
+        "SHA": "${{ github.sha }}",
+        "RUN_URL": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+        "RUN_ATTEMPT": "${{ github.run_attempt }}",
+    }
+
+
+@pytest.mark.parametrize(("result", "status", "gh_exit"), [
+    ("failure", "failure", 0),
+    ("cancelled", "cancelled", 0),
+    ("skipped", "skipped", 0),
+    ("", "unknown", 0),
+    ("unexpected status\n@other", "unknown", 0),
+    ("failure", "failure", 42),
+])
+def test_keyed_alert_creates_one_issue(tmp_path, result, status, gh_exit):
+    _, workflow = _workflow("hygiene-keyed.yml")
+    step, = workflow["jobs"]["repository-hygiene-alert"]["steps"]
+    gh = tmp_path / "gh"
+    gh.write_text(
+        '#!/bin/sh\n'
+        'set -eu\n'
+        'printf "%s\\n" "$@" >> issue-args\n'
+        'cat >> issue-body\n'
+        'exit "$GH_EXIT"\n'
+    )
+    gh.chmod(0o700)
+    sha = "abc1234" + "0" * 33
+    repo_url = "https://github.com/example-owner/example-repo"
+    run_url = f"{repo_url}/actions/runs/12345"
+    outcome = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "GH_TOKEN": "test-only-token",
+            "GH_REPO": "example-owner/example-repo",
+            "OWNER": "example-owner",
+            "KEYED_RESULT": result,
+            "SHA": sha,
+            "RUN_URL": run_url,
+            "RUN_ATTEMPT": "2",
+            "GH_EXIT": str(gh_exit),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert outcome.returncode == gh_exit, outcome.stderr
+    assert (tmp_path / "issue-args").read_text().splitlines() == [
+        "issue", "create",
+        "--title", "Keyed repository hygiene did not succeed on main (abc1234)",
+        "--assignee", "example-owner",
+        "--body-file", "-",
+    ]
+    body = (tmp_path / "issue-body").read_text().splitlines()
+    assert f"- Keyed scan status: {status}" in body
+    assert f"- Commit SHA: {sha}" in body
+    assert f"- [Workflow run]({run_url}), attempt 2" in body
+    assert body[0].startswith("@example-owner, follow the [When a keyed scan fails](")
+    assert f"{repo_url}/blob/main/docs/hygiene-keyed-rollout.md#when-a-keyed-scan-fails" in body[0]
+    assert "@other" not in "\n".join(body)
 
 
 def test_tag_push_requires_commit_in_main_history(repo):
