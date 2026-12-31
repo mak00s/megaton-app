@@ -3,9 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 from megaton_lib.cli_help import build_parser
 
@@ -44,16 +54,56 @@ def load_pending_verification_store(
     return data
 
 
+def _store_mode(path: Path) -> int | None:
+    try:
+        return stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def _store_lock(pending_file: str | Path) -> Iterator[None]:
+    if fcntl is None:
+        yield
+        return
+
+    path = Path(pending_file).resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = _store_mode(path)
+    # Keep this inode in place across replacements and between waiters.
+    lock_path = path.with_name(path.name + ".lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600 if mode is None else mode & 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def save_pending_verification_store(
     pending_file: str | Path,
     data: dict[str, Any],
 ) -> Path:
     """Persist a pending follow-up store with stable formatting."""
     path = Path(pending_file)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-        f.write("\n")
+    target = path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = _store_mode(target)
+    temp = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+    # Let the OS apply umask for new stores without changing the process umask.
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            if mode is not None:
+                temp.chmod(mode)
+            os.fsync(f.fileno())
+        os.replace(temp, target)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
     return path
 
 
@@ -112,15 +162,16 @@ def append_pending_verification_task(
     duplicate_keys: tuple[str, ...] = (),
 ) -> tuple[bool, dict[str, Any] | None]:
     """Append a pending task unless a duplicate already exists."""
-    data = load_pending_verification_store(pending_file)
-    verifications = data.setdefault("verifications", [])
-    if duplicate_keys:
-        for existing in verifications:
-            if all(existing.get(key) == task.get(key) for key in duplicate_keys):
-                return False, existing
-    verifications.append(dict(task))
-    save_pending_verification_store(pending_file, data)
-    return True, None
+    with _store_lock(pending_file):
+        data = load_pending_verification_store(pending_file)
+        verifications = data.setdefault("verifications", [])
+        if duplicate_keys:
+            for existing in verifications:
+                if all(existing.get(key) == task.get(key) for key in duplicate_keys):
+                    return False, existing
+        verifications.append(dict(task))
+        save_pending_verification_store(pending_file, data)
+        return True, None
 
 
 def register_pending_verification_task(
@@ -191,20 +242,21 @@ def mark_verification_task_completed(
     extra_updates: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Mark a task as completed and persist the update."""
-    data = load_pending_verification_store(pending_file)
-    for task in data.get("verifications", []):
-        if task.get("id") != task_id:
-            continue
-        task["status"] = "completed"
-        task["completed_at"] = (now or datetime.now(JST)).isoformat()
-        task["result"] = result
-        if notes:
-            task["notes"] = notes
-        if extra_updates:
-            task.update(extra_updates)
-        save_pending_verification_store(pending_file, data)
-        return task
-    return None
+    with _store_lock(pending_file):
+        data = load_pending_verification_store(pending_file)
+        for task in data.get("verifications", []):
+            if task.get("id") != task_id:
+                continue
+            task["status"] = "completed"
+            task["completed_at"] = (now or datetime.now(JST)).isoformat()
+            task["result"] = result
+            if notes:
+                task["notes"] = notes
+            if extra_updates:
+                task.update(extra_updates)
+            save_pending_verification_store(pending_file, data)
+            return task
+        return None
 
 
 def mark_verification_task_completed_by_file(
@@ -218,36 +270,37 @@ def mark_verification_task_completed_by_file(
     extra_updates: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Mark the pending task for a verification file as completed."""
-    data = load_pending_verification_store(pending_file)
-    matched_completed_partial: dict[str, Any] | None = None
-    for task in data.get("verifications", []):
-        if _normalize_path_value(task.get("verification_file", "")) != _normalize_path_value(verification_file):
-            continue
-        if verification_type and str(task.get("verification_type", "")).strip() != verification_type:
-            continue
-        if task.get("status") != "pending":
-            if result == "pass" and task.get("result") == "partial":
-                matched_completed_partial = task
-            continue
-        task["status"] = "completed"
-        task["completed_at"] = (now or datetime.now(JST)).isoformat()
-        task["result"] = result
-        if notes:
-            task["notes"] = notes
-        if extra_updates:
-            task.update(extra_updates)
-        save_pending_verification_store(pending_file, data)
-        return task
-    if matched_completed_partial is not None:
-        matched_completed_partial["completed_at"] = (now or datetime.now(JST)).isoformat()
-        matched_completed_partial["result"] = result
-        if notes:
-            matched_completed_partial["notes"] = notes
-        if extra_updates:
-            matched_completed_partial.update(extra_updates)
-        save_pending_verification_store(pending_file, data)
-        return matched_completed_partial
-    return None
+    with _store_lock(pending_file):
+        data = load_pending_verification_store(pending_file)
+        matched_completed_partial: dict[str, Any] | None = None
+        for task in data.get("verifications", []):
+            if _normalize_path_value(task.get("verification_file", "")) != _normalize_path_value(verification_file):
+                continue
+            if verification_type and str(task.get("verification_type", "")).strip() != verification_type:
+                continue
+            if task.get("status") != "pending":
+                if result == "pass" and task.get("result") == "partial":
+                    matched_completed_partial = task
+                continue
+            task["status"] = "completed"
+            task["completed_at"] = (now or datetime.now(JST)).isoformat()
+            task["result"] = result
+            if notes:
+                task["notes"] = notes
+            if extra_updates:
+                task.update(extra_updates)
+            save_pending_verification_store(pending_file, data)
+            return task
+        if matched_completed_partial is not None:
+            matched_completed_partial["completed_at"] = (now or datetime.now(JST)).isoformat()
+            matched_completed_partial["result"] = result
+            if notes:
+                matched_completed_partial["notes"] = notes
+            if extra_updates:
+                matched_completed_partial.update(extra_updates)
+            save_pending_verification_store(pending_file, data)
+            return matched_completed_partial
+        return None
 
 
 def finalize_followup_verification(
