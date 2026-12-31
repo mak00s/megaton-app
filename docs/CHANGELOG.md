@@ -11,6 +11,12 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 - Preserve ordered MIME body sections in quoted Gmail replies and forwards.
   Reject ambiguous body layouts before creating a draft.
 
+- **Behavior change** — `collect_site_frames()` raises `SiteCollectionError`
+  by default when every attempted site fails. Pass `on_all_failed="warn"`
+  to restore the previous warning and empty list behavior. Use
+  `collect_site_frames_with_outcome()` for per-site failure details and counts.
+  A blank property cell that pandas reads as `NaN` now counts as a missing
+  property and is skipped instead of being attempted and failing.
 - Check inline Japanese Gmail body sizes against CP932 for Shift_JIS and a
   two-byte extension size estimate for ISO-2022-JP and EUC-JP before warning.
   Keep strict size checks for attachments and guide users to
