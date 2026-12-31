@@ -318,7 +318,7 @@ def _resolve_single_json(
 STORE_PREFIX = "store:"
 
 
-def _store():
+def _store(home=None):
     """The machine-wide credential store (megaton >= 2.6.0, ``~/.config/megaton``)."""
     try:
         from megaton.auth.store import CredentialStore
@@ -326,16 +326,16 @@ def _store():
         raise RuntimeError(
             "--account / store:<name> needs the megaton credential store (megaton>=2.6.0): pip install -U megaton"
         ) from exc
-    return CredentialStore()
+    return CredentialStore(home=home)
 
 
-def store_user_token(account: str) -> tuple[str, str]:
+def store_user_token(account: str, *, home=None) -> tuple[str, str]:
     """Resolve a store user (alias or email) to ``(token_path, email)``.
 
     The token file is the store's own ``users/<email>.json``; callers keep verifying
     the OAuth identity against the returned email exactly as with an explicit file.
     """
-    store = _store()
+    store = _store(home)
     email = store.resolve_email(account)
     path = store.user_token_path(email)
     if not path.is_file():

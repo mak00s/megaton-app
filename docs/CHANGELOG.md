@@ -4,6 +4,8 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Calendar and Drive scope guidance now includes the selected non-default credential store.
+
 - Check inline Japanese Gmail body sizes against CP932 for Shift_JIS and a
   two-byte extension size estimate for ISO-2022-JP and EUC-JP before warning.
   Keep strict size checks for attachments and guide users to

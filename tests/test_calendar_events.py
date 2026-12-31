@@ -158,8 +158,9 @@ def test_timed(api):
     )
 
 
-def test_scopes(monkeypatch, tmp_path, capsys):
-    missing_scope(cli, monkeypatch, tmp_path, capsys, ["create", *CREATE, "--apply"])
+@pytest.mark.parametrize("home_mode", ["default", "environment", "explicit"])
+def test_scopes(monkeypatch, tmp_path, capsys, home_mode):
+    missing_scope(cli, monkeypatch, tmp_path, capsys, ["create", *CREATE, "--apply"], home_mode)
 
 
 def test_minimal_grants(api):

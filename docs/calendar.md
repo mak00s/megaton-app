@@ -41,3 +41,7 @@ This suppresses updates to other people. Personal reminders still use the
 calendar defaults on creation. Updates leave existing reminders unchanged.
 Private events can still reveal busy times. Check calendar sharing, delegate
 access and organization policies separately.
+
+Use `--home` on the operation or set `MEGATON_HOME` to select a dedicated credential store.
+If a scope is missing, `next_action` includes `megaton auth --home <STORE> login …`
+when the selected store differs from the default.
