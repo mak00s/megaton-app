@@ -734,6 +734,7 @@ forward --message-id m1 --to reader@example.com --body-html-file note.html --no-
 - `</head>` や `<body>` が省略されても本文を残す。元の表示文字が整形ですべて失われる場合は、元メールの text/plain を HTML 用にエスケープして使う。代替になる本文がなければ下書きの書き込み前に停止する。
 - `multipart/related` の本文は `start` が指す Content-ID のパートから取得する。指定がない場合や一致するパートがない場合は先頭を使う。ほかのパートは HTML やテキストでも関連ファイルとして扱い、転送時に `--no-attachments` を付けると除外する。
 - 外部画像の HTTP / HTTPS 参照は残す。CLI は画像を取得しないが、下書きを開いたときに外部へ通信する場合がある。
+- reply の `--quote` と forward は、`multipart/mixed` の本文を元の順に引用する。`multipart/alternative` の plain と HTML は同じ本文の形式違いとして扱い、ファイル名付きのパートや添付指定されたパートは本文に含めない。同じ形式が1組の alternative 内で重複するなど、本文の区切りを確定できない構成では `GmailValidationError` で止まり、下書きを作らない。
 - forward は `--message-id` と新しい `--to` が必須。返信用ヘッダーやスレッド ID を付けず、既存の Fwd: を重ねない。転送見出しに元の From、Date、Subject、To、Cc と本文を含むため、転送先への開示範囲を確認する。元のファイルとインライン画像は通常添付として引き継ぐ。`--no-attachments` で元の添付を外せる。`--attach` で指定した追加分は残る。複合 MIME の添付など安全に複製できないものは停止する。
 - create、reply、update、forward は `--expect-signature` のいずれかの文字列を、引用を除く末尾の空行以外の 5 行で探す。指定がなければ `MEGATON_GMAIL_SIGNATURE` を使う。結果の `signature_check` は両方未設定なら `not_configured`（確認なし）、見つかれば `ok`、見つからなければ `missing`。`missing` の場合だけ `warnings` に `expected_signature_missing` を返し、処理は続ける。既存本文の引用判定には Gmail の引用クラス、blockquote、行頭の引用記号や見出しを使う。
 
