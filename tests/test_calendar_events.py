@@ -39,7 +39,16 @@ class Calendar(Fake):
         if action == "freebusy.query":
             return {"calendars": {"primary": {"busy": []}}}
         if action in ("events.patch", "events.insert"):
-            self.event.update(p["body"], etag='"2"')
+            body = p["body"].copy()
+            if action == "events.patch":
+                for key in ("start", "end"):
+                    if key in body:
+                        body[key] = {
+                            field: value
+                            for field, value in {**self.event.get(key, {}), **body[key]}.items()
+                            if value is not None
+                        }
+            self.event.update(body, etag='"2"')
             self.event.update(self.corrupt)
         return self.event.copy()
 
@@ -142,6 +151,46 @@ def test_reject(api, change):
     api.event.update(change)
     api.invoke("update", *UPDATE, "--apply", ok=False)
     assert not api.writes
+
+
+@pytest.mark.parametrize(("previous", "new", "cleared"), [
+    ("date", "dateTime", {"date": None}),
+    ("dateTime", "date", {"dateTime": None, "timeZone": None}),
+    ("dateTime", "dateTime", {}),
+])
+def test_patch_time_representation(api, previous, new, cleared):
+    def times(field, day):
+        return [
+            f"2030-01-{date:02}" + ("T09:00:00+01:00" if field == "dateTime" else "")
+            for date in (day, day + 1)
+        ]
+
+    previous_values = times(previous, 1)
+    new_values = times(new, 3)
+    zone = {"timeZone": "Europe/Paris"} if previous == "dateTime" else {}
+    for key, value in zip(("start", "end"), previous_values, strict=True):
+        api.event[key] = {previous: value, **zone}
+
+    data = api.invoke("update", *UPDATE, "--start", new_values[0], "--end", new_values[1], "--apply")
+    _, params, headers = next(call for call in api.calls if call[0] == "events.patch")
+    assert headers == {"If-Match": '"1"'}
+    assert params["sendUpdates"] == "none"
+    for key, value in zip(("start", "end"), new_values, strict=True):
+        assert params["body"][key] == {new: value, **cleared}
+        assert data["event"][key] == ({new: value, **zone} if previous == new else {new: value})
+    assert data["verified"]
+
+
+def test_patch_rejects_readback_with_stale_time_representation(api):
+    api.event["start"] = {"date": "2030-01-01"}
+    api.event["end"] = {"date": "2030-01-02"}
+    api.corrupt = {"start": {"date": "2030-01-01", "dateTime": "2030-01-03T09:00:00+01:00"}}
+    data = api.invoke(
+        "update", *UPDATE, "--start", "2030-01-03T09:00:00+01:00",
+        "--end", "2030-01-03T10:00:00+01:00", "--apply", ok=False,
+    )
+    assert data["errors"] == ["ReadbackFailed"]
+    assert api.writes == ["events.patch"]
 
 
 def test_timed(api):

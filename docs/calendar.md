@@ -26,6 +26,11 @@ covers event reads and writes. Owned scopes limit access to owned calendars.
 Events and availability default to primary and accept `--calendar-id`.
 Times use RFC 3339 with an offset. All-day events use dates and an exclusive end.
 
+When switching between an all-day and a timed event, provide both `--start`
+and `--end`. The update clears the old time representation and any attached
+time zone. Timed inputs carry their own offset. Edits that keep the same time
+representation preserve the event's attached time zone.
+
 Writes preview by default. Review before adding `--apply`. Each create run
 generates its own ID. Keep the apply result or audit ID for an event lookup
 if verification fails. Never replay an uncertain write. Preserve the quotes
