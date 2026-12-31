@@ -21,6 +21,11 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 - **Behavior change** — `ExecutionTracker.read_sheet_df` and `ReportRun.read_sheet_df`
   now propagate read errors by default. Pass `strict=False` to restore the warning
   and empty DataFrame on failure.
+
+- Record zero-row report `save_sheet` calls as `skipped_write` with note
+  `empty_dataframe` and `rows: null`. The megaton call and return value stay the same.
+  Behavior change: the empty table is no longer cached for validation, so a later
+  `open_sheet_df` in the same run returns the rows still on the sheet instead of an empty table.
 - Check inline Japanese Gmail body sizes against CP932 for Shift_JIS and a
   two-byte extension size estimate for ISO-2022-JP and EUC-JP before warning.
   Keep strict size checks for attachments and guide users to

@@ -241,6 +241,9 @@ def save_sheet_table(
     Optional visual/grid formatting delegates to the public ``mg.sheet.*``
     helpers provided by megaton. Direct-gspread helpers remain available for
     low-level batchUpdate use cases.
+
+    Returns True when the save call and any requested formatting complete
+    without raising. This does not indicate whether any data was written.
     """
     if df is None or not isinstance(df, pd.DataFrame):
         raise TypeError("df must be a pandas DataFrame")
