@@ -326,16 +326,16 @@ class ExecutionTracker:
         gs_url: str,
         sheet_name: str,
         *,
-        strict: bool = False,
+        strict: bool = True,
     ) -> pd.DataFrame:
         """Read a worksheet into a DataFrame.
 
         Parameters
         ----------
         strict:
-            When *True*, propagate any read error to the caller instead of
-            returning an empty DataFrame.  Use this for cumulative sheets
-            where silently losing the existing data would cause overwrites.
+            By default, propagate read errors to the caller. Pass *False*
+            to log a warning and return an empty DataFrame on failure.
+            A successfully read worksheet with no rows returns an empty DataFrame.
         """
         try:
             return self.normalize_sheet_df(
@@ -374,6 +374,11 @@ class ExecutionTracker:
         note: str = "",
         start_row: int | None = None,
     ) -> bool:
+        """Save a table and record its data write in the run summary.
+
+        The return value does not indicate whether data was written.
+        The summary entry's mode distinguishes an overwrite from a skipped data write.
+        """
         if self._skip_if_disabled(gs_url, sheet_name):
             return False
         saved = save_sheet_table(
@@ -384,7 +389,9 @@ class ExecutionTracker:
             sort_by=sort_by,
             start_row=start_row,
         )
-        if saved:
+        if saved and len(df) == 0:
+            self.record_sheet_event(gs_url, sheet_name, "skipped_write", note="empty_dataframe")
+        elif saved:
             self.record_sheet_event(
                 gs_url,
                 sheet_name,

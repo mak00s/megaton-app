@@ -1,6 +1,7 @@
 """Recording discovery-style API with explicit per-test responses."""
 
 import json
+import shlex
 from types import SimpleNamespace
 
 from megaton_lib import google_personal as common
@@ -75,19 +76,35 @@ class Fake:
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
 
-def missing_scope(cli, monkeypatch, tmp_path, capsys, args):
+def missing_scope(cli, monkeypatch, tmp_path, capsys, args, home_mode="default"):
     path = tmp_path / "fake"
     path.write_text('{"scopes":[]}')
-    monkeypatch.setattr(
-        common.credentials, "store_user_token", lambda _: (path, "owner")
-    )
+    store_home = tmp_path / "fictional store"
+    monkeypatch.delenv("MEGATON_HOME", raising=False)
+    if home_mode == "environment":
+        monkeypatch.setenv("MEGATON_HOME", str(store_home))
+    elif home_mode == "explicit":
+        monkeypatch.setenv("MEGATON_HOME", str(tmp_path / "other store"))
+        args = [*args, "--home", str(store_home)]
+
+    def store(account, *, home=None):
+        assert account == "alias"
+        assert home == (str(store_home) if home_mode == "explicit" else None)
+        return path, "owner"
+
+    monkeypatch.setattr(common.credentials, "store_user_token", store)
     calls = []
     monkeypatch.setattr(
         "googleapiclient.discovery.build", lambda *a, **kw: calls.append(a)
     )
     assert cli.main([*args, "--account", "alias"]) == 1
     data = json.loads(capsys.readouterr().out)
-    assert data["next_action"].startswith(
-        "megaton auth login --account alias --scopes https://"
-    )
+    command = shlex.split(data["next_action"])
+    expected = ["megaton", "auth"]
+    if home_mode != "default":
+        expected += ["--home", str(store_home.resolve())]
+    expected += ["login", "--account", "alias", "--scopes"]
+    assert command[:len(expected)] == expected
+    assert command[len(expected)].startswith(common.PREFIX)
+    assert command[-3:] == ["--no-browser", "--port", "8765"]
     assert not calls

@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 
 from megaton_lib.report_run import ReportRun, start_report_run
+from megaton_lib.report_validation import ExecutionTracker
 
 
 class TestStartReportRun:
@@ -125,6 +126,25 @@ class TestReportRunLifecycle:
         run.tracker.save_sheet.assert_called_once_with(
             run.mg, gs_url="u", sheet_name="s", df=df,
         )
+
+
+class TestReportRunReadSheet:
+    def test_propagates_read_error_by_default(self):
+        mg = MagicMock()
+        mg.gs.sheet.select.side_effect = RuntimeError("API temporarily unavailable")
+        run = ReportRun(name="r1", tracker=ExecutionTracker(), mg=mg)
+
+        with pytest.raises(RuntimeError, match="API temporarily unavailable"):
+            run.read_sheet_df(gs_url="u", sheet_name="s")
+
+    def test_forwards_explicit_non_strict_mode(self):
+        mg = MagicMock()
+        mg.gs.sheet.select.side_effect = RuntimeError("API temporarily unavailable")
+        run = ReportRun(name="r1", tracker=ExecutionTracker(), mg=mg)
+
+        result = run.read_sheet_df(gs_url="u", sheet_name="s", strict=False)
+
+        pd.testing.assert_frame_equal(result, pd.DataFrame())
 
 
 class TestFetchForSites:

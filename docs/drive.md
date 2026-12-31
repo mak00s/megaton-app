@@ -75,3 +75,7 @@ is unknown, inspect that ID with meta. Imports (`--convert document`,
 `spreadsheet` or `presentation`) cannot use reserved IDs or binary checksums.
 Check the returned ID if available, otherwise search by name and inspect
 parents. Never replay an uncertain upload.
+
+Use `--home` on the operation or set `MEGATON_HOME` to select a dedicated credential store.
+If a scope is missing, `next_action` includes `megaton auth --home <STORE> login …`
+when the selected store differs from the default.

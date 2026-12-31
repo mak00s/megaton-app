@@ -4,6 +4,38 @@ Only user-impacting changes are listed here (feature additions, bug fixes, and b
 
 ## Unreleased
 
+- Calendar updates clear stale date, date-time and time zone fields when switching between all-day and timed events.
+
+- Calendar and Drive scope guidance now includes the selected non-default credential store.
+
+- Preserve ordered MIME body sections in quoted Gmail replies and forwards.
+  Reject ambiguous body layouts before creating a draft.
+
+- **Behavior change** — `collect_site_frames()` raises `SiteCollectionError`
+  by default when every attempted site fails. Pass `on_all_failed="warn"`
+  to restore the previous warning and empty list behavior. Use
+  `collect_site_frames_with_outcome()` for per-site failure details and counts.
+  A blank property cell that pandas reads as `NaN` now counts as a missing
+  property and is skipped instead of being attempted and failing.
+
+- **Behavior change** — `ExecutionTracker.read_sheet_df` and `ReportRun.read_sheet_df`
+  now propagate read errors by default. Pass `strict=False` to restore the warning
+  and empty DataFrame on failure.
+
+- Record zero-row report `save_sheet` calls as `skipped_write` with note
+  `empty_dataframe` and `rows: null`. The megaton call and return value stay the same.
+  Behavior change: the empty table is no longer cached for validation, so a later
+  `open_sheet_df` in the same run returns the rows still on the sheet instead of an empty table.
+
+- **Behavior change** — Automatic AA follow-up checks now keep `partial` and
+  `incomplete` tasks pending and move their deadline to the next AA reflection time. Pass
+  `recheck_results=()` to `mark_verification_task_completed_by_file()` or
+  `finalize_followup_verification()` to complete every result as before.
+  Existing stores are not rewritten or migrated.
+
+- Save pending AA verification tasks atomically and serialize concurrent additions
+  and completions on POSIX.
+
 - Check inline Japanese Gmail body sizes against CP932 for Shift_JIS and a
   two-byte extension size estimate for ISO-2022-JP and EUC-JP before warning.
   Keep strict size checks for attachments and guide users to

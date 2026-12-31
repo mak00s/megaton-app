@@ -423,8 +423,11 @@ Failure:
 | `tracker.append_sheet(mg, gs_url=, sheet_name=, df=)` | 指定した `df` を追記。空の表または `None` の場合は追記せず `False` を返す |
 
 全メソッドは `write_enabled=False` 時にスキップし、run summary に `mode="skipped_write"` として記録する。
+0 行の表を `save_sheet`（`start_row` 指定時を含む）に渡すと、従来どおり megaton の保存を呼び、正常終了時は `True` を返す。実行概要には `mode="skipped_write"`、`note="empty_dataframe"`、`rows=null` を記録する。
+実行概要の `entries` を読む側は、`skipped_write` を書き込み件数や行数の集計から除外する。
+これは書き込みが有効なときの挙動。空の表は検証用のキャッシュに入れないので、同じ実行の中でそのタブを `open_sheet_df` で読むと、空の表ではなく、シートに残っている行が返る。
 
-読み取りは `tracker.read_sheet_df(mg, gs_url, sheet_name, *, strict=False)`。`strict=True` の場合は読み取りエラーをそのまま送出し、`False`（既定）の場合は警告を出して空 DataFrame を返す。累積シートで既存データを失いたくない処理では `strict=True` を使う。
+読み取りは `tracker.read_sheet_df(mg, gs_url, sheet_name, *, strict=True)`。既定（`strict=True`）では読み取りエラーをそのまま送出する。`strict=False` を明示した場合は警告を出して空 DataFrame を返す。正常に読めて行がないシートは、どちらの場合も空 DataFrame を返す。`ReportRun.read_sheet_df` はキーワード引数をそのまま渡すので、同じ既定になる。
 
 ### Google Docs Edits
 
@@ -734,6 +737,7 @@ forward --message-id m1 --to reader@example.com --body-html-file note.html --no-
 - `</head>` や `<body>` が省略されても本文を残す。元の表示文字が整形ですべて失われる場合は、元メールの text/plain を HTML 用にエスケープして使う。代替になる本文がなければ下書きの書き込み前に停止する。
 - `multipart/related` の本文は `start` が指す Content-ID のパートから取得する。指定がない場合や一致するパートがない場合は先頭を使う。ほかのパートは HTML やテキストでも関連ファイルとして扱い、転送時に `--no-attachments` を付けると除外する。
 - 外部画像の HTTP / HTTPS 参照は残す。CLI は画像を取得しないが、下書きを開いたときに外部へ通信する場合がある。
+- reply の `--quote` と forward は、`multipart/mixed` の本文を元の順に引用する。`multipart/alternative` の plain と HTML は同じ本文の形式違いとして扱い、ファイル名付きのパートや添付指定されたパートは本文に含めない。同じ形式が1組の alternative 内で重複するなど、本文の区切りを確定できない構成では `GmailValidationError` で止まり、下書きを作らない。
 - forward は `--message-id` と新しい `--to` が必須。返信用ヘッダーやスレッド ID を付けず、既存の Fwd: を重ねない。転送見出しに元の From、Date、Subject、To、Cc と本文を含むため、転送先への開示範囲を確認する。元のファイルとインライン画像は通常添付として引き継ぐ。`--no-attachments` で元の添付を外せる。`--attach` で指定した追加分は残る。複合 MIME の添付など安全に複製できないものは停止する。
 - create、reply、update、forward は `--expect-signature` のいずれかの文字列を、引用を除く末尾の空行以外の 5 行で探す。指定がなければ `MEGATON_GMAIL_SIGNATURE` を使う。結果の `signature_check` は両方未設定なら `not_configured`（確認なし）、見つかれば `ok`、見つからなければ `missing`。`missing` の場合だけ `warnings` に `expected_signature_missing` を返し、処理は続ける。既存本文の引用判定には Gmail の引用クラス、blockquote、行頭の引用記号や見出しを使う。
 
@@ -912,6 +916,15 @@ python scripts/check_pending_verifications.py ...
 ```
 
 Use this when validation flows register Adobe Analytics follow-up checks and you need to inspect or complete the shared pending-task store.
+
+Automatic checks keep `partial` and `incomplete` tasks pending and set `due_at` to
+the next AA reflection time after each check. Use `--all` to see them immediately.
+They appear in the default overdue list once the new deadline has passed.
+The CLI shows the previous result and check count when both are available.
+Manual completion by ID (`--complete`) closes the task for any result and preserves the count.
+
+Saves replace the JSON file atomically. On systems with `fcntl`, additions and updates
+lock the adjacent `<filename>.lock` file from read through replacement. Leave this file in place.
 
 | Option | Description |
 |---|---|
@@ -1570,13 +1583,33 @@ update). No Gmail or Box operations occur here.
 |----------|-------------|
 | `run_report_df(mg, dimensions, metrics, ...)` | Execute `mg.report.run()` and return `result.df` |
 | `merge_dataframes(frames, on, how="left", int_cols=None)` | Merge DataFrames in order, skipping `None`/empty frames |
-| `collect_site_frames(mg, sites_df, fetch_fn, ...)` | Loop site settings and collect non-empty per-site frames |
+| `collect_site_frames(mg, sites_df, *, fetch_fn, ...)` | Return a list of non-empty per-site frames and raise by default if every attempted site fails |
+| `collect_site_frames_with_outcome(mg, sites_df, *, fetch_fn, ...)` | Return the frames and a `SiteCollectionOutcome` using the same failure policies |
 | `report_data_or_empty(mg, expected_cols)` | Return `mg.report.data` with guaranteed columns/order |
 | `run_report_data_or_empty(mg, dimensions, metrics, expected_cols, ...)` | Run report and return `report.data` in stable schema |
 | `run_report_merge(mg, reports, on, how="outer", fillna_value=None)` | Run multiple report specs and merge by shared keys |
 | `build_filter(*parts)` | Build GA4 filter string from non-empty parts |
 | `to_datetime_col(df, col="date")` | Convert a date-like column to datetime |
 | `to_numeric_cols(df, cols, fillna=None, as_int=False)` | Convert selected columns to numeric |
+
+Both collectors print a warning for each failed property selection or fetch.
+They accept the keyword-only options `on_all_failed="raise"` and
+`on_partial_failure="warn"`. Set `on_all_failed="warn"` to return an empty
+list of frames on total failure, or `on_partial_failure="raise"` to raise on
+partial failure. A raised `SiteCollectionError` exposes the completed
+`SiteCollectionOutcome` through its `outcome` attribute.
+
+The outcome records `attempted`, `with_rows`, `empty`, `failed`, and `skipped`.
+The `failed` tuple holds `SiteFailure` records in site order, with `site`,
+`property_id`, `error_type`, and a message truncated to 200 characters when
+needed. Sites explicitly skipped or missing a property count toward `skipped`.
+
+| Outcome status | Meaning |
+|----------------|---------|
+| `ok` | Every attempted site succeeded, including results with an empty DataFrame or `None` |
+| `partial` | Some attempted sites failed and at least one succeeded |
+| `all_failed` | Every attempted site failed |
+| `no_sites` | No sites were attempted |
 
 ### GSC Helpers (`megaton_lib.gsc_utils`)
 
@@ -1809,9 +1842,17 @@ Whitespace in an existing cell counts as content.
 | `is_capy_answered(page)` | Return whether CAPY has written a non-empty answer token |
 | `wait_for_capy_answer(page, ...)` | Poll until CAPY writes an answer token |
 | `solve_capy_puzzle(page, ...)` | Center, validate, and solve a visible CAPY drag puzzle; returns `CapySolveResult` with drag and answer-token details |
-| `finalize_followup_verification(...)` | Attach follow-up metadata, save the verification JSON, and complete the matching pending task |
+| `finalize_followup_verification(...)` | Attach follow-up metadata, save the verification JSON, and record the matching task's result |
 
 Notes:
+- `mark_verification_task_completed_by_file()` and `finalize_followup_verification()`
+  accept `recheck_results=("partial", "incomplete")`. Each check of a pending task
+  records `result` and `last_checked_at` and increments `check_count` (starting at 1).
+  Results in the tuple leave it pending without `completed_at` and reschedule it
+  with `next_aa_reflection_time()`. Other results, including `fail` and `mismatch`,
+  complete it. Pass `recheck_results=()` to complete every result.
+  No migration is needed. A later `pass` can still update an already completed
+  `partial` task.
 - Playwright page wrappers default to `stealth=True`: they use a real Chrome
   user-agent, disable Chromium automation blink features, and hide
   `navigator.webdriver` so Adobe Analytics validation traffic is not dropped

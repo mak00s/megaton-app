@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import shlex
 import sys
@@ -17,10 +18,13 @@ class InputError(ValueError):
     """Safe guidance to include in the JSON response."""
 
 
-def connect(service, account, requirements):
+def connect(service, account, requirements, *, home=None):
     from google.oauth2.credentials import Credentials
     from google.auth.transport.requests import Request
     from googleapiclient.discovery import build
+    from megaton.auth.store import DEFAULT_HOME, HOME_ENV
+
+    store_home = home or os.environ.get(HOME_ENV)
 
     def check(scopes):
         missing = [
@@ -29,12 +33,18 @@ def connect(service, account, requirements):
             if not any(PREFIX + scope in scopes for scope in group)
         ]
         if missing:
+            command = "megaton auth"
+            if store_home:
+                location = Path(store_home).expanduser().resolve()
+                if location != Path(DEFAULT_HOME).expanduser().resolve():
+                    command += f" --home {shlex.quote(str(location))}"
             raise InputError(
-                f"megaton auth login --account {shlex.quote(account)} "
+                f"{command} login --account {shlex.quote(account)} "
                 f"--scopes {','.join(missing)} --no-browser --port 8765"
             )
 
-    path, expected = credentials.store_user_token(account)
+    kwargs = {'home': home} if home else {}
+    path, expected = credentials.store_user_token(account, **kwargs)
     info = json.loads(Path(path).read_text())
     if (
         info.get("type", "authorized_user") != "authorized_user"
@@ -93,6 +103,7 @@ def commands(parser, guard, scopes, names):
         )
         sub.error = invalid_args
         sub.add_argument("--account", required=True, help="Stored user alias or email")
+        sub.add_argument("--home", help="Credential store directory (default: MEGATON_HOME or the standard store)")
         if guard.is_write(name):
             sub.add_argument(
                 "--apply", action="store_true", help="Apply once after preview"
@@ -119,7 +130,8 @@ def main(argv, parser, guard, client):
         requirements = client.SCOPES[name]
         if callable(requirements):
             requirements = requirements(args)
-        api, expected, args.grants = connect(guard.service, args.account, requirements)
+        home = {"home": args.home} if args.home else {}
+        api, expected, args.grants = connect(guard.service, args.account, requirements, **home)
         result["account"] = guard.check_account(expected, client.identity(api))
         if guard.is_write(name):
             if args.apply and audit_log.audit_path(guard.service) is None:

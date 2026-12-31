@@ -288,8 +288,9 @@ def test_limits(api, tmp_path, monkeypatch):
     assert not api.writes and not (tmp_path / "out").exists()
 
 
-def test_scopes(monkeypatch, tmp_path, capsys):
-    missing_scope(cli, monkeypatch, tmp_path, capsys, ["update", *UPDATE, "--apply"])
+@pytest.mark.parametrize("home_mode", ["default", "environment", "explicit"])
+def test_scopes(monkeypatch, tmp_path, capsys, home_mode):
+    missing_scope(cli, monkeypatch, tmp_path, capsys, ["update", *UPDATE, "--apply"], home_mode)
 
 
 def test_file_grant_requires_creation_marker(api):

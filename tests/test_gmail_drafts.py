@@ -7,6 +7,7 @@ import sys
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
+from html import escape
 from types import SimpleNamespace
 
 import pytest
@@ -1376,3 +1377,89 @@ def test_related_history_uses_only_root(setup, start, nested):
         assert "Resource" not in html + plain
     kept = client.prepare_forward("src", expected_email=service.account, to=["reader@example.com"])
     assert len(kept.summary()["attachments"]) == 2
+
+
+def _mixed_history(message, shape):
+    def body(text, *, alternative=False, subtype="plain"):
+        part = EmailMessage()
+        part.set_content(f"<p>{escape(text)}</p>" if subtype == "html" else text, subtype=subtype)
+        if alternative:
+            part.add_alternative(f"<p><b>{escape(text)}</b></p>", subtype="html")
+        return part
+
+    message.clear_content()
+    first = body("Section one & detail", alternative=shape != "plain")
+    second = body("Section two", alternative=shape == "alternatives",
+                  subtype="html" if shape == "mixed-formats" else "plain")
+    image = EmailMessage()
+    image.set_content(b"sample", maintype="image", subtype="png", filename="sample.png")
+    named_text = EmailMessage()
+    named_text.set_content("Named attachment", filename="note.txt", disposition="inline")
+    attached_text = EmailMessage()
+    attached_text.set_content("Unnamed attachment", disposition="attachment")
+    if shape == "single":
+        message.make_mixed()
+        message.set_payload([first, image, named_text, attached_text])
+    elif shape == "duplicate-alternative":
+        message.make_alternative()
+        message.set_payload([first, second])
+    elif shape == "mixed-alternative":
+        mixed = EmailMessage()
+        mixed.make_mixed()
+        mixed.set_payload([first, image, second])
+        message.make_alternative()
+        message.set_payload([mixed])
+    else:
+        message.make_mixed()
+        message.set_payload([first, image, second, named_text, attached_text])
+        if shape == "parallel":
+            message.set_type("multipart/parallel")
+
+
+@pytest.mark.parametrize("operation", ["reply", "forward"])
+@pytest.mark.parametrize("shape", ["plain", "alternatives", "mixed-formats", "single"])
+def test_mixed_history_preserves_body_sections(setup, operation, shape):
+    client, service = setup
+    _mixed_history(service.source, shape)
+    if operation == "reply":
+        draft = client.prepare_reply("source", expected_email=service.account, body_text="Reply", quote=True)
+    else:
+        draft = client.prepare_forward("source", expected_email=service.account, to=["reader@example.com"])
+    plain = draft.message.get_body(("plain",)).get_content()
+    html = draft.message.get_body(("html",)).get_content()
+    first_html = "Section one &amp; detail"
+    if shape != "plain":
+        first_html = f"<b>{first_html}</b>"
+    for content, first in [(plain, "Section one & detail"), (html, first_html)]:
+        assert content.count(first) == 1
+        if shape == "single":
+            assert "Section two" not in content
+        else:
+            assert content.count("Section two") == 1
+            assert content.index(first) < content.index("Section two")
+        assert "Named attachment" not in content and "Unnamed attachment" not in content
+    if shape == "alternatives":
+        assert "<b>Section two</b>" in html
+    elif shape == "mixed-formats":
+        assert "<p>Section two</p>" in html
+    names = [item["filename"] for item in draft.summary()["attachments"]]
+    assert names == (["sample.png", "note.txt", "attachment"] if operation == "forward" else [])
+
+
+@pytest.mark.parametrize("operation", ["reply", "forward"])
+@pytest.mark.parametrize("shape,error", [
+    ("duplicate-alternative", "Ambiguous MIME alternatives"),
+    ("mixed-alternative", "Ambiguous MIME alternatives"),
+    ("parallel", "Unsupported MIME body layout"),
+])
+def test_ambiguous_history_stops_before_writing(cli_setup, tmp_path, capsys, operation, shape, error):
+    _, service = cli_setup
+    _mixed_history(service.source, shape)
+    body = tmp_path / "reply.txt"
+    body.write_text("Reply", encoding="utf-8")
+    options = ["--body-file", str(body), "--quote"] if operation == "reply" else ["--to", "reader@example.com"]
+    assert cli.main([operation, "--message-id", "source", *options, "--apply"]) == 1
+    output = capsys.readouterr()
+    assert error in output.out + output.err
+    assert "Section one" not in output.out + output.err
+    assert not service.writes
