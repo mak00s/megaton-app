@@ -60,7 +60,7 @@ def _time(value):
 def _value(field):
     return (
         date.fromisoformat(field["date"])
-        if "date" in field
+        if field.get("date") is not None
         else timestamp(field["dateTime"])
     )
 
@@ -87,7 +87,10 @@ def _solo(event, account):
 def _matches(saved, body):
     for key, value in body.items():
         if key in ("start", "end"):
-            if _value(saved[key]) != _value(value):
+            observed = saved[key]
+            if _value(observed) != _value(value):
+                return False
+            if any(v is None and observed.get(field) is not None for field, v in value.items()):
                 return False
         elif saved.get(key, "") != value:
             return False
@@ -186,6 +189,18 @@ def run(api, args, result, guard):
         start, end = _value(merged["start"]), _value(merged["end"])
         if type(start) is not type(end) or start >= end:
             raise InputError("Use matching start/end types and an exclusive later end.")
+
+    if not creating:
+        for key in ("start", "end"):
+            if key not in body:
+                continue
+            previous = current[key]
+            old_type = "dateTime" if "date" in body[key] else "date"
+            if previous.get(old_type) is not None:
+                # Calendar PATCH merges object fields. Drop the old time representation.
+                body[key][old_type] = None
+                if previous.get("timeZone") is not None:
+                    body[key]["timeZone"] = None
 
     def write():
         params = dict(calendarId="primary", body=body, sendUpdates="none")
