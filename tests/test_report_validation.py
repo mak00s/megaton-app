@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pandas as pd
@@ -105,3 +106,49 @@ def test_read_sheet_df_returns_normalized_rows(rows, expected):
     result = ExecutionTracker().read_sheet_df(mg, "https://example.com", "summary")
 
     pd.testing.assert_frame_equal(result, expected)
+
+
+@pytest.fixture
+def append_mg():
+    return SimpleNamespace(
+        open=SimpleNamespace(sheet=Mock(return_value=True)),
+        append=SimpleNamespace(to=SimpleNamespace(sheet=Mock())),
+        report=SimpleNamespace(data=pd.DataFrame({"value": [99]})),
+    )
+
+
+def test_append_sheet_writes_and_records_supplied_frame(append_mg):
+    tracker = ExecutionTracker()
+    df = pd.DataFrame({"value": [1, 2]})
+
+    assert tracker.append_sheet(append_mg, gs_url="book", sheet_name="tab", df=df) is True
+
+    append_mg.open.sheet.assert_called_once_with("book")
+    append_mg.append.to.sheet.assert_called_once_with(sheet_name="tab", df=df)
+    pd.testing.assert_frame_equal(tracker.frame_cache[("book", "tab")], df)
+    (entry,) = tracker.run_summary["entries"]
+    assert (entry["mode"], entry["rows"]) == ("append", 2)
+
+
+@pytest.mark.parametrize("df", [pd.DataFrame(columns=["value"]), None])
+def test_append_sheet_skips_missing_rows(append_mg, df):
+    tracker = ExecutionTracker()
+
+    assert tracker.append_sheet(append_mg, gs_url="book", sheet_name="tab", df=df) is False
+
+    append_mg.open.sheet.assert_not_called()
+    append_mg.append.to.sheet.assert_not_called()
+    assert tracker.run_summary["entries"] == []
+
+
+def test_append_sheet_skips_disabled_write(append_mg):
+    tracker = ExecutionTracker(write_enabled=False)
+
+    assert tracker.append_sheet(
+        append_mg, gs_url="book", sheet_name="tab", df=append_mg.report.data
+    ) is False
+
+    append_mg.open.sheet.assert_not_called()
+    append_mg.append.to.sheet.assert_not_called()
+    (entry,) = tracker.run_summary["entries"]
+    assert entry["mode"] == "skipped_write"

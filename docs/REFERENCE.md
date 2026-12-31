@@ -420,7 +420,7 @@ Failure:
 | `tracker.replace_sheet_groups(mg, gs_url=, sheet_name=, df_new=, remove_group_keys=)` | グループ単位で置換 |
 | `tracker.duplicate_sheet(mg, gs_url=, source_sheet_name=, new_sheet_name=)` | シート複製 |
 | `tracker.update_sheet_cells(mg, gs_url=, cells_to_update=)` | セル更新 |
-| `tracker.append_sheet(mg, gs_url=, sheet_name=, df=)` | 追記 |
+| `tracker.append_sheet(mg, gs_url=, sheet_name=, df=)` | 指定した `df` を追記。空の表または `None` の場合は追記せず `False` を返す |
 
 全メソッドは `write_enabled=False` 時にスキップし、run summary に `mode="skipped_write"` として記録する。
 
@@ -484,6 +484,33 @@ APIのUTF-16 indexは各段階の最新snapshotから内部解決し、利用者
 CLI保存形式は `{"schema_version":"docs-mutations/v1","mode":"dry_run","plan":...}`。
 Planは本文を含む。ハッシュは認証署名ではないため、承認済みdigestをPlanとは別に保持する。
 
+新しい Plan の既定は `scoped`。文書全体の revision と予想結果を照合したい場合は
+`docs_mutate plan --concurrency strict` または `DocsClient.plan_mutations(..., concurrency="strict")`
+を指定する。モードは承認した Plan に固定され、apply 時に切り替えることはできない。
+`strict` は従来どおり `concurrency` 項目を持たず、同じ入力なら digest も変わらない。
+保存済みの旧形式の Plan は引き続き `strict` として apply・verify される。
+preview の `guarded_range` は対象本文ブロックと前後各1ブロックを含む。挿入では挿入位置の両隣、
+移動では移動元から移動先までの区間と両隣を保護する。セルの置換では表全体とその両隣、
+空段落の削除では前後の非空アンカーと、その間の空段落を保護する。
+同じ表の複数セルを編集するときは元の fingerprint を指定し、各バッチで直前までの予想結果に
+一致する表を特定して、行・列・段落と現在のインデックスを解決する。所属見出しと境界を照合し、
+候補が一意に再特定できない場合、対象・境界・名前付きスタイルが変わった場合は停止する。
+
+scoped では各バッチ直前に最新 snapshot を取得し、UTF-16 index を解決し直す。
+`requiredRevisionId` にその revision を指定するため、取得と書き込みの間に更新が入ると
+Docs がバッチ全体を拒否する。競合時にサーバーが変更を合成する `targetRevisionId` は使わない。
+拒否・partial・結果不明のときは Receipt を確認し、再適用は自動で行わない。
+表の挿入途中は、応答 revision と最初の読み戻しが一致した場合だけ、中間状態を次のバッチの基準にする。
+その読み戻しより前に別の編集が入ったときは、表の内部が誰に変更されたか判定できないため停止する。
+
+scoped の読み戻しでは対象と境界を検証し、範囲外の変化を失敗条件から分ける。
+Receipt の `outside_before_write` は承認時との差、`outside_during_readback` は直前の snapshot との差、
+`outside_scope_changes` は最終時点の承認済み Plan との差を、本文・文書コンテキスト・別タブの区分で返す。
+`outside_readback_state` でバッチ応答と同じ revision の変化か、より後の revision で観測した変化かを区別する。
+範囲外の差があるときは、どの編集者の変更かまでは特定できない。scoped の `verified` は対象範囲の確認を示す。
+見出しIDのない段落には不変の識別子がない。文面も境界も同一の範囲を同じ節に移し替えた場合の
+同一性までは保証できないため、そのような編集を並行して行う場合は `strict` を使う。
+
 対応操作（各操作の `id` は一意な英数字・ハイフン等）:
 - `insert_paragraphs`: `anchor`, `position=before|after`, `paragraphs`。各段落は文字列または
   `text/paragraph_style/text_style/bullet`。改行を含む本文は段落リストへ分ける。
@@ -516,6 +543,8 @@ Planは本文を含む。ハッシュは認証署名ではないため、承認�
 - `move_paragraphs`: `anchor/last/destination/position`。現在は非箇条書き・単一textRunの
   再現可能な書式のみ。mixed runs、特殊要素、末尾段落の削除・移動は拒否。
 - `style_paragraph`: `paragraph_style/text_style/bullet`。箇条書きはフラットなDISC preset。
+  `scoped` では書式と箇条書きの指定を承認済みの Plan から取り、範囲は最新文書の対象段落で解決する。
+  両モードとも `bullet: true` は対象段落の箇条書きを解除してから作り直し、`bullet: false` は解除だけを行う。
   本文段落の `paragraph_style.pageBreakBefore`（boolean）で段落前の改ページを指定できる。
   表内・ヘッダー・フッターの段落は対象外。
 - `insert_image`: `image_path/width_pt/height_pt`。ローカルPNG/JPEG、50MB未満・25MP以下。
@@ -570,6 +599,37 @@ Googleの[desktop Picker手順](https://developers.google.com/workspace/drive/pi
 upload結果不明はfileIdが分からない場合もある。Receiptのplan_digest/operation_idとDrive上の
 appPropertiesを管理者が確認する。cleanup失敗は `ok=false`。共有ポリシーにより公開不可なら停止。
 
+### Service audit logs
+
+[Service Guard](service-guard.md) records one JSON object per line, including
+`service` and `operation`. The default path is
+`~/.local/state/megaton/<service>-audit.jsonl`. Set `MEGATON_AUDIT_DIR` to
+choose another private directory. `MEGATON_<SERVICE>_AUDIT_LOG` takes precedence
+and selects a file. Service names match `[a-z][a-z0-9_-]*`. Uppercase the
+name and replace hyphens with underscores for the environment variable.
+Only `MEGATON_<SERVICE>_AUDIT_LOG=off` disables logging for that service.
+When the shared directory is selected, `MEGATON_AUDIT_DIR=off` is invalid.
+That setting or a blank selected path makes `audit_path` raise `ValueError`.
+The pre-write log then raises `AuditError` and blocks the
+write. Result logging warns on stderr. Neither falls back to the working directory.
+
+Service Guard trims and lowercases effect tags and allows only `create`,
+`update` and `label`. `run_write` takes a shallow copy of `details` for both
+records. The required `readback` callback receives the write result and must
+return a nonempty, truthy confirmation. Exceptions and all falsy values, including
+`None`, `False`, `{}`, `[]`, `0` and `""`, raise `ReadbackFailed`. Truthy results
+pass through unchanged. Pass `service_guard.NO_READBACK` only for adapters
+that perform their own verification. Both `WriteOutcomeUnknown` and
+`ReadbackFailed` expose the exception type without displaying the private
+`original` exception in ordinary tracebacks.
+
+### Personal Calendar and Drive
+
+- [Calendar](calendar.md) — `python -m megaton_lib.calendar_events` で予定と空き時間を取得し、本人だけの非公開予定を作成・更新する。
+- [Drive](drive.md) — `python -m megaton_lib.drive_files` で検索・取得、権限の件数と本人だけが所有するかの確認、非共有ファイルの作成・更新を行う。
+
+どちらも `--account` で本人を照合し、書き込みは下見が既定。`--apply` で一度だけ実行し、読み戻して確認する。
+
 ### Gmail Draft Helpers
 
 `megaton_lib.gmail_client` は Gmail API の薄い共通 wrapper。
@@ -583,17 +643,20 @@ appPropertiesを管理者が確認する。cleanup失敗は `ok=false`。共有�
 | `parse_email_list(value)` | comma / semicolon / newline 区切りの宛先文字列を list 化 |
 | `GmailClient.create_draft(sender=, to=, subject=, body_text=, cc=None, bcc=None)` | Gmail draft を作成。Bcc は Gmail が送信するまで draft MIME に保持される |
 
-#### Draft-Only Reply and Update
+#### Gmail の認証と下書き操作
 
-通常メールも含め、対象IDを明示した下書き操作だけを扱う。送信・自動返信・監視は提供しない。
+通常メールの検索・取得、下書き操作、選択したメールのラベル変更を扱う。送信・自動返信・監視は提供しない。
 認証は authorized-user OAuth のみ。サービスアカウント/ADC は拒否する。
-`SCOPES_REPLY` は `gmail.readonly` + `gmail.compose`。CLIでこれを要求するのは`reply`のみ。
-`create/get/update/verify` は `SCOPES_DRAFT` (composeのみ) を要求し、既存のcompose-only
-tokenをそのまま利用できる。既に付与されたscopeをこの選択で取り消すわけではない。
+`SCOPES_REPLY` は `gmail.readonly` + `gmail.compose`。`reply` と `forward` に必要。
+`create/update` は `SCOPES_DRAFT` (gmail.compose)、`search/message/thread/attachment` は
+`SCOPES_DETECT` (gmail.readonly) が必要。`drafts/get/verify` は Gmail v1 の
+`users.drafts.list` と `users.drafts.get` の定義に従い gmail.readonly または
+gmail.compose を受け付ける。scope 情報のない旧 token では drafts は readonly、
+get/verify は従来の compose を指定する。既に付与されたscopeをこの選択で取り消すわけではない。
 token JSONにscopeが記録されている場合、必要な操作のscopeを満たすか確認し、記録された
 scopeのままrefreshする。既存の`gmail.modify`（または`https://mail.google.com/`）は
 readonly/composeを包含するものとして扱う。権限不足はrefresh前に停止し、refresh応答に
-granted scopesがある場合も検証する。scope情報のない旧tokenは従来通り要求scopeで読み込む。
+granted scopesがある場合も検証する。scope情報のない旧tokenは `label` の場合は拒否し、既存操作では従来通り要求scopeで読み込む。
 tokenの書き戻し・自動再認可はしない。
 compose 自体は送信可能な
 OAuth scope であり、「下書き専用」は実装の制限であってトークンの権限制限ではない。
@@ -602,8 +665,11 @@ OAuth scope であり、「下書き専用」は実装の制限であってト�
 |---|---|
 | `load_draft_credentials_from_env(env_prefix="", scopes=None)` | 明示した token JSON/path のみ。既定scopeは既存のcompose。環境変数は下表と共通 |
 | `client.assert_account(expected_email)` | `users.getProfile` の実メールアドレスと照合。不一致は停止 |
-| `GmailDraftContent.new(sender=, to=, subject=, body_text=, cc=None, bcc=None, attachments=None)` | 書き込みのない新規MIME組み立て |
-| `client.prepare_reply(message_id, expected_email=, body_text=, reply_all=True, self_aliases=(), attachments=None)` | `GmailDraftContent` を返す。元メール取得のみ。既定は全員返信 |
+| `GmailDraftContent.new(sender=, to=, subject=, body_text=None, body_html=None, cc=None, bcc=None, attachments=None)` | 書き込みのない新規MIME組み立て |
+| `client.prepare_reply(message_id, expected_email=, body_text=None, body_html=None, quote=False, quote_locale="ja", reply_all=True, self_aliases=(), attachments=None)` | `GmailDraftContent` を返す。元メール取得のみ。既定は全員返信 |
+| `client.prepare_forward(message_id, expected_email=, to=, body_text=None, body_html=None, attachments=None, include_attachments=True)` | 転送用の新規下書きの MIME を返す |
+| `client.list_labels()` | 既存ラベルの id、name、type |
+| `client.change_labels(expected_email=, message_id=None, thread_id=None, add=(), remove=(), archive=False, unarchive=False, apply=False)` | 1 件の変更計画。apply 時は変更と再取得検証 |
 | `client.create_reply_draft(message_id, expected_email=, **reply_options)` | 作成と再取得検証。構造化結果を返す |
 | `client.get_draft(draft_id)` | `DRAFT` ラベルを確認して `GmailDraft(id, message_id, content, fingerprint)` を返す。content.message は本文を含むMIME |
 | `content.updated(body_text=None, body_html=None, to=None, cc=None, bcc=None, subject=None, attachments=None)` | コピーを編集。Noneは保持、空listはクリア。body_htmlは既存HTML本文を置換しplain本文を再生成 |
@@ -613,7 +679,9 @@ OAuth scope であり、「下書き専用」は実装の制限であってト�
 | `client.verify_draft_summary(draft, expected=json_result)` | 保存したCLI結果の完全なcontent summaryと比較 |
 
 `message_id` は Gmail内部ID。`In-Reply-To` は元メールのRFC `Message-ID`。
-`threadId`、件名を維持し、Referencesに元の祖先と親を設定する。不正/曖昧な返信
+`threadId` を維持し、Referencesに元の祖先と親を設定する。reply は元の件名の先頭に
+`Re: ` を付ける。`Re:` で始まる場合は大文字・小文字や半角・全角のコロンを問わずそのまま使う。
+`Fwd:` や `Fw:` には `Re: ` を付ける。reply に `--subject` はなく、update で接頭辞を追加することもない。不正/曖昧な返信
 ヘッダーは拒否。返信先はReply-To優先。全員返信は元To/CCを加え、自分・明示した
 自己エイリアスを除外、To→CC→BCCの順で重複除外する。Bcc、元添付、本文引用は
 自動継承しない。自分が送ったメールへの返信は拒否し、受信メールの選択を求める。
@@ -639,16 +707,126 @@ HTMLは実行・外部取得・サニタイズしない。CSSによる見た目�
 署名・暗号化・埋め込みメール等の複雑なMIME更新は拒否する。
 fingerprintは取得後の変更検知であり、Gmail UIとの同時編集を原子的に防ぐロックではない。
 
-CLI: `python -m megaton_lib.gmail_draft {create,reply,get,update,verify} --help`
+CLI: `python -m megaton_lib.gmail_draft {create,reply,get,update,verify,search,message,thread,attachment,drafts,forward,label,labels} --help`
 
-- `create/reply/update`: 既定preview。`--apply`時だけ書く。APIの読み取りやtoken refreshはpreviewでも発生する。
+- `create/reply/update/forward/label`: 既定preview。`--apply`時だけ書く。APIの読み取りやtoken refreshはpreviewでも発生する。
 - 共通: `--account <alias|email>`で既存ストアtokenと本人確認メールを指定できる。account指定時はtokenの環境変数よりストアを優先する。`--expected-email` / `GMAIL_DRAFT_EXPECTED_EMAIL`はストアのメールより優先する。account未指定時は従来のtoken環境変数と本人確認メールが必須。`--format json|text` (既定json)。
-- `reply`: `--message-id`, `--body-file` 必須。既定は全員返信（元To/CCを継承、自分と重複を除外）。`--reply-all` は明示指定として維持。`--sender-only` でReply-To（なければFrom）のみに返信し、元To/CCは継承しない。両フラグは排他。`--self-alias`, `--attach` に対応。Pythonでも `reply_all=False` で送信者のみを選択できる。
-- `create`: `--to`, `--subject`, `--body-file` 必須。`--cc`, `--bcc`, `--attach` に対応。
+- `reply`: `--message-id` と本文が必須。既定は全員返信（元To/CCを継承、自分と重複を除外）。`--reply-all` は明示指定として維持。`--sender-only` でReply-To（なければFrom）のみに返信し、元To/CCは継承しない。両フラグは排他。`--self-alias`, `--attach` に対応。Pythonでも `reply_all=False` で送信者のみを選択できる。
+- `create`: `--to`, `--subject` と本文が必須。`--cc`, `--bcc`, `--attach` に対応。
 - `update`: `--draft-id`, `--expected-fingerprint` 必須。`--attach`は置換、`--clear-attachments`は削除。
   排他的な`--body-file` / `--body-html-file`、`--to`, `--cc`, `--bcc`, `--clear-cc`, `--clear-bcc`に対応。thread所属の件名変更は拒否。
 - `get`: `--draft-id` 必須。`--body-output`で本文を明示exportできる。新規ファイルのみ、0600。既定はplain優先、HTMLのみならHTML本文を保存。`--body-format plain|html`で取得表現を限定でき、存在しなければ停止する。
 - `verify`: `--draft-id`, `--expected-json` 必須。preview/get/作成/更新の保存JSONを期待値とする。
+
+#### 本文・引用・転送
+
+`python -m megaton_lib.gmail_draft` に次の引数を続ける。例はすべてプレビュー。
+
+```bash
+create --to reader@example.com --subject Report --body-html-file report.html
+reply --message-id m1 --body-file reply.txt --quote --quote-locale ja
+forward --message-id m1 --to reader@example.com --body-html-file note.html --no-attachments --attach report.pdf
+```
+
+- 本文は UTF-8 の `--body-file` と `--body-html-file` のどちらか一方。HTML から update と同じ方法で text/plain を作る。create と reply は本文必須。forward の添え書きは省略できる。
+- reply の `--quote` は元の日時と From に続けて本文を引用する。日時行は `--quote-locale ja|en`（既定 ja）。plain では各行に `> ` を付け、HTML では `div.gmail_quote` 内の `blockquote.gmail_quote` に元の HTML またはエスケープした plain を入れる。返信に元の添付は付けない。
+- 引用・転送では、元メールの HTML を許可した要素・属性だけで再構築する。スクリプト、スタイル、埋め込み要素、フォーム、イベント属性、危険な URL は除く。CID 画像は代替テキストに置き換える。
+- `</head>` や `<body>` が省略されても本文を残す。元の表示文字が整形ですべて失われる場合は、元メールの text/plain を HTML 用にエスケープして使う。代替になる本文がなければ下書きの書き込み前に停止する。
+- `multipart/related` の本文は `start` が指す Content-ID のパートから取得する。指定がない場合や一致するパートがない場合は先頭を使う。ほかのパートは HTML やテキストでも関連ファイルとして扱い、転送時に `--no-attachments` を付けると除外する。
+- 外部画像の HTTP / HTTPS 参照は残す。CLI は画像を取得しないが、下書きを開いたときに外部へ通信する場合がある。
+- forward は `--message-id` と新しい `--to` が必須。返信用ヘッダーやスレッド ID を付けず、既存の Fwd: を重ねない。転送見出しに元の From、Date、Subject、To、Cc と本文を含むため、転送先への開示範囲を確認する。元のファイルとインライン画像は通常添付として引き継ぐ。`--no-attachments` で元の添付を外せる。`--attach` で指定した追加分は残る。複合 MIME の添付など安全に複製できないものは停止する。
+- create、reply、update、forward は `--expect-signature` のいずれかの文字列を、引用を除く末尾の空行以外の 5 行で探す。指定がなければ `MEGATON_GMAIL_SIGNATURE` を使う。結果の `signature_check` は両方未設定なら `not_configured`（確認なし）、見つかれば `ok`、見つからなければ `missing`。`missing` の場合だけ `warnings` に `expected_signature_missing` を返し、処理は続ける。既存本文の引用判定には Gmail の引用クラス、blockquote、行頭の引用記号や見出しを使う。
+
+#### Gmail のラベル
+
+```bash
+labels
+label --message-id m1 --add Review --star --read
+label --thread-id t1 --remove Label_1 --archive
+```
+
+- `labels` は `items` に名前・ID・種別を返す。Gmail v1 の `users.labels.list` は gmail.labels でも使えるが、本人照合の `users.getProfile` も必要なため CLI は gmail.metadata、gmail.readonly、gmail.modify または既存のフルアクセスを受け付ける。
+- `label` はプレビューも含め `gmail.modify` が必要。Gmail v1 の `users.messages.modify` と `users.threads.modify` はこの権限または既存の `https://mail.google.com/` に限られる。gmail.labels、gmail.readonly、gmail.compose の組み合わせでは変更できない。権限が不足しても再同意や追加は行わない。
+- 対象は `--message-id` か `--thread-id` の一方。`--add` / `--remove` は繰り返し可能。既存ユーザーラベルの名前または ID と STARRED、UNREAD、IMPORTANT に限る。未登録・曖昧な指定・追加と解除の競合は拒否する。ラベルは作成しない。
+- `--star` / `--unstar` は STARRED の追加・解除、`--read` / `--unread` は UNREAD の解除・追加。INBOX は `--archive` / `--unarchive` による解除・追加のみ。TRASH、SPAM、DRAFT、SENT など、ほかのシステムラベルは変更不可。
+- `before` はメッセージ別の現在値、`add` / `remove` は要求した ID、`changes` は元の状態との差分。`--apply` は一度だけ変更し、`after` を取得して全メッセージを検証する。対象構成や指定外のラベルが変わった場合も検証失敗とする。`label_differences` にメッセージごとに予定外の追加（`added`）と解除（`removed`）のラベル名を返す。結果不明や検証失敗では再実行せず現状を確認する。
+- `undo_commands` は変更前の状態に戻すためのメッセージ別プレビュー。すでに希望の状態だったラベルは含めない。現在の状態と差分を確認してから必要なコマンドにだけ `--apply` を付ける。同時編集を防ぐロックはない。
+
+#### Gmail の検索と取得
+
+`python -m megaton_lib.gmail_draft` の後に次の引数を指定する。認証は上記の共通設定を使う。
+
+| 引数の例 | 結果 |
+|---|---|
+| `search --query "from:author@example.com" --by message --max 20` | `items` に id、message_id、thread_id、date、from、to、subject、labels、has_attachments。本文の抜粋は `--snippet` 指定時だけ。悪意のある内容も含み得るため取り扱いに注意する |
+| `message --message-id m1 --body-output body.txt --body-format plain` | From、To、Cc、Date、Subject、RFC Message-ID（`rfc_message_id`）、ラベル、添付一覧、本文の有無と長さ |
+| `thread --thread-id t1 --body-output-dir bodies` | `items` に message と同じ要約。指定時だけ新規ディレクトリ（0700）内に連番で本文を保存。本文のない行は保存を省略 |
+| `attachment --message-id m1 --part-id 0.1 --output report.pdf` | 保存したバイト数 `size` と `sha256`。同名など一意に選べない場合は添付一覧を返して停止 |
+| `drafts --query "subject:report" --max 10` | `items` に draft_id、message_id、thread_id、subject、to、cc、updated_at。検索式は省略可。更新時刻には Gmail が返す `internalDate`（ミリ秒）を使用し、編集時刻との一致は保証しない。draft_id で get した最新の fingerprint を update に渡す |
+
+search と drafts は 1 ページずつ取得する。`--max` は 1〜100（既定 20）。
+`next_page_token` があれば同じ条件に `--page-token` を追加する。search の `--by thread` は
+スレッド ID を id に使い、末尾のメッセージから日時・ヘッダー・抜粋を、全メッセージからラベルと添付有無を取得する。
+一覧の各結果について詳細取得の API 呼び出しが発生する。
+
+新しい取得コマンドのヘッダーは Gmail が返した文字列。message と thread の添付一覧には
+`filename`、`mime_type`、`size`、`part_id`、`index`、`attachment_id` を返す。
+attachment の選択方法は次のうち 1 つだけ指定する。
+
+- `--part-id 0.1`（推奨）は同じメッセージ内で呼び出しをまたいで使える Gmail の `partId`。
+- `--index 0` は各メッセージの添付一覧の先頭を 0 とした順番。`--filename report.pdf` はファイル名の完全一致で選ぶ。
+- `--attachment-id` は互換用。`attachment_id` は取得ごとに変わることがあるため、同じ呼び出しの中でしか使えない。
+
+選択したパートの取得には今回の `attachmentId` を使う。データが直接入っている添付は
+`attachment_id` が null でも、ほかの 3 通りで保存できる。保存先に添付名を使わない。
+`has_body` と `body_length` は添付を除いた
+plain/html パートの有無と Gmail が報告した合計バイト数。`body_parts` に形式別のサイズを返す。
+引用・転送と message、thread、get の本文保存には、ファイル名がなく Content-Disposition が未指定または inline の text/plain・text/html だけを使う。ファイル名付きの inline テキストは添付として扱う。
+本文は既定では保存せず、端末にも出さない。message は `--body-output`、thread は
+`--body-output-dir` 指定時に plain 優先で HTML にフォールバックする。message は
+`--body-format plain|html` で形式を限定できる。本文・添付の保存はすべて新規ファイル（0600）限定。
+message と thread は Gmail が返した本文のバイト列をそのまま保存する。HTML 内の charset 宣言は書き換えない。
+HTML は未加工のため、信頼できない内容として扱う。
+
+パートのバイト数が Gmail の `body.size` と一致すれば、文字コードを検査せずに保存する。
+サイズが異なる場合に保存できるのは、本文として選んだ `attachmentId` のないパートが
+UTF-8 として読める場合だけ。宣言された文字コードに戻したバイト数で照合する。
+Shift_JIS は CP932 でも照合する。ISO-2022-JP と EUC-JP は、宣言どおりに符号化できない文字のうち
+CP932 でちょうど2バイトの文字だけを JIS X 0208 の文字に置き換え、文全体を再符号化してサイズを照合する。
+これは丸数字などを含む本文向けのサイズ照合で、半角カナなど他の差は扱わない。保存する本文は変換しない。
+一致しない場合や文字コードが不明・変換不能な場合は、元のバイト列を保存して
+そのメールの `warnings` に `body_size_unverified` を追加する。
+UTF-8 として読めなければ保存に失敗する。`attachment` ではテキストを含むすべての添付でサイズの一致が必要。
+
+`thread --body-output-dir` は途中で保存に失敗しても後続の本文を保存し、元の連番を維持する。
+失敗した行は `body_output: null` と `errors` にエラーの種類だけを返す。
+全体の結果は `ok: false`、`exit_code: 1` となり、`failed_message_ids` に失敗したメールの ID を列挙する。
+本文がないメールは失敗に数えない。
+認証の更新に失敗した後は、追加取得が必要な本文を `RefreshError` として記録し、
+取得済みのインライン本文は引き続き保存する。
+
+全コマンドの結果と一覧の各行に `thread_url`、`message_url` と `url`（スレッド優先）を追加。
+Gmail の `#all/<ID>` を使用し、下書き編集画面を直接開く保証はない。
+下書きの結果と drafts の各行には `draft_url_unverified`（`https://mail.google.com/mail/u/0/#drafts?compose=<下書きの message.id>`）も返す。この形式は実際の Gmail では未確認で、対象の下書きを開ける保証はない。
+作成前のプレビューなど ID がない場合は null。`--url-authuser` を明示した場合だけ URL にアカウントを含める。
+
+#### Gmail CLI の監査ログ
+
+既定は `~/.local/state/megaton/gmail-audit.jsonl`。`MEGATON_GMAIL_AUDIT_LOG` は共通の `MEGATON_AUDIT_DIR` より優先する。
+各行に `service="gmail"` を記録する。専用ディレクトリ（0700）とファイル（0600）を使用し、
+既存の公開範囲が広い場合は拒否する。追記は O_APPEND と排他ロックを使用する。
+日時、ホスト、呼び出し元（`MEGATON_CALLER` または cwd）、操作、アカウント、apply、
+各 ID、件名、宛先、検索式、結果、例外型、件数を記録する。一覧は行ごとのメタデータも含む。
+`hostname` は `MEGATON_MACHINE` を優先する。未設定の macOS では `/usr/sbin/scutil --get` で
+`LocalHostName`、`ComputerName` の順に確認する（各 1 秒まで、結果はプロセス内でキャッシュ）。
+どちらも取得できない場合と macOS 以外では `socket.gethostname()` を使う。
+返信・転送は元メッセージ ID、label は追加・解除する ID とメッセージ別の差分、適用・検証状態も記録する。本文・引用・抜粋・添付データ・トークンは記録しない。ログ自体は機密として保管する。
+
+`--apply` は書き込み前に `phase=before_write` を同期保存できなければ停止する。
+この行の ok は事前記録の成功だけを示す。全操作の終了時に `phase=result` を追記する。
+読み取りや終了時の記録失敗は標準エラーに警告し、結果を保持する。書き込みを自動再試行しない。
+
+#### 下書きの出力
 
 JSON契約 `schema_version="gmail-draft/v1"`:
 `ok`, `exit_code`, `action`, `applied`, `verified`, `account`, `draft_id`, `message_id`,
@@ -670,7 +848,10 @@ CLIと保存後readbackでは `errors=["draft_not_active"]`、`verified=false`�
 検査は取得時点の状態であり、直後の送信を防ぐロックではない。
 `verify_draft_summary` は取得済みスナップショットの比較のみ。現在の状態の検証は
 `verify_draft` またはCLI `verify` で再取得する。
-書き込みタイムアウトも自動再試行しない。exit 0=要求した処理成功、1=処理/検証失敗、
+下書きの作成・更新とメッセージ・スレッドのラベル変更は、認証後に送信する HTTP リクエストを 1 回に制限する。
+書き込み専用の通信処理で httplib2 の切断時再送、リダイレクト、認証エラー後の再送を抑止し、googleapiclient の `num_retries=0` を指定する。読み取りの再試行設定は変えない。
+応答が届かなかった場合でも作成済みの可能性がある。`applied=null` なら `drafts` で作成状況を確認し、更新は `get`、ラベル変更は対象の現状を確認してから再操作を判断する。
+exit 0=要求した処理成功、1=処理/検証失敗、
 2=argparse引数エラー（JSON契約の対象外）。`verified=true`は送信や受信者への配送を意味しない。
 既存`create_draft()`は返却互換のため生のGmail応答のままで、自動再取得検証はしない。
 このAPIもFromとOAuthアカウントを照合するため、送信元エイリアスは未対応。
@@ -1173,9 +1354,40 @@ results expose `.completeness`. AA and BigQuery keep their existing semantics.
 
 ### Todoist Task Handoffs (`megaton_lib.todoist_client`)
 
-Personal API token only: `TodoistClient(token, timeout=15, expected_user_id=None)`
-or `TodoistClient.from_env(...)` reading exactly `TODOIST_TOKEN`. No token
-discovery, OAuth consent, connector/browser fallback or new dependencies.
+`TodoistClient(token, timeout=15, expected_user_id=None)` accepts a personal
+token. `TodoistClient.from_env(...)` and `todoist_tasks` accept exactly one of
+`TODOIST_TOKEN` and `TODOIST_TOKEN_FILE`. The `todoist_completion` functions
+also use this selection when `token=` is omitted. An explicit string token
+conflicts with a file setting in those functions.
+
+`TodoistClient.from_token_file(path, refresh_margin=timedelta(minutes=5), clock=None, ...)`
+reads an owner-only OAuth file (mode `0600`) in an owner-only directory
+(mode `0700`). The optional clock returns an aware UTC datetime.
+The client checks expiry under an exclusive lock before each read and
+before the write audit entry and Receipt claim. A task POST uses that
+prepared access token without refreshing again.
+Only GET on HTTP 401 with error code 477 can retry once after refresh.
+Task writes, code exchanges and refresh POSTs never retry. OAuth POSTs
+use a dedicated session independent of the caller's API session.
+`TodoistAuthError` derives from `TodoistError`.
+`TodoistRefreshNotSent` derives from `TodoistAuthError`. It indicates a
+refresh POST failed before transmission and the start marker was cleared.
+Only `requests.exceptions.ConnectTimeout` and a plain `ConnectionError`
+caused by urllib3 `NewConnectionError` (including `NameResolutionError`)
+qualify. A later invocation may refresh with the original token. Unknown
+causes, SSL and proxy errors, read timeouts and failed marker cleanup
+require [refresh recovery](todoist.md#refresh-recovery). This exception
+does not apply to the initial authorization code exchange.
+
+Use [Todoist OAuth initialization and recovery](todoist.md#oauth-file).
+`todoist_auth init` prints the authorization URL to stderr and a JSON
+summary to stdout after verification. `status --token-file PATH` is offline
+and reports `expires_at`, `has_refresh_token`, `refresh_started` and `scope`.
+The private JSON uses `schema_version="todoist-oauth/v1"`, `access_token`,
+optional `refresh_token`, `expires_at` (ISO UTC), `client_id`, `client_secret`
+and `scope`. A retained `refresh_started_at` blocks further rotation even when
+the old refresh token is present. Do not edit or copy this file.
+
 `account()` returns only the user ID (the raw user API response can contain a
 token and is never exposed). The optional `expected_user_id` rejects a different
 account before task access. IDs are opaque strings, never converted to integers.
@@ -1183,6 +1395,9 @@ account before task access. IDs are opaque strings, never converted to integers.
 | API | Contract |
 | --- | --- |
 | `list_tasks(label=None, project_id=None)` | Active tasks, all cursor pages; invalid/repeated cursors fail rather than return partial results. |
+| `list_projects()` | All pages of projects with `id`, `name`, `is_shared` and `is_inbox_project`. |
+| `update_task(task_id, expected_fingerprint=..., content=None, description=None, priority=None, due_string=None, apply=False, receipt_path=None)` | Supply at least one field. Readback checks values and unchanged fields. For `due_string` it requires a nonempty, nonrecurring `due` matching the POST response. Recurring tasks cannot accept `due_string`. |
+| `set_labels(task_id, expected_fingerprint=..., add=(), remove=(), apply=False, receipt_path=None)` | Replace labels with the reviewed list plus additions minus removals. Receipt retains `before.labels`. |
 | `get_task(task_id)` | Explicit ID, validated `checked` boolean and `is_deleted=false`. Completed tasks may return 404 (documented) or 200 with `checked=true` (observed live); neither alone proves receipt completion. |
 | `list_completed_tasks(since=..., until=..., project_id=None)` | Read-only completed-task history by completion time. `since`/`until` are timezone-aware datetimes; the range must be positive and at most 89 days (the endpoint allows about three months). Every item must have `completed_at` inside `[since, until)`. Use it as positive completion evidence; a missing active task proves nothing. |
 | `find_unique_task(tasks, content_prefix=...)` | Boundary-aware prefix lookup; no match returns None, multiple matches raise `TodoistError`. Prefix policy belongs in the consumer. |
@@ -1191,7 +1406,7 @@ account before task access. IDs are opaque strings, never converted to integers.
 | `complete_task(task_id, expected_fingerprint=None, expected_occurrence=None, apply=False, receipt_path=None)` | Explicit active task. Recurring tasks require the reviewed fingerprint and exact original `due.date` as `expected_occurrence`, with a valid server `completed_count`. Changed fingerprints, occurrence dates or active subtasks stop. Existing receipts verify only; never POST again. |
 | `verify_receipt(receipt_path)` | GET only, validates the account and saved expected result. 404 is not proof of completion. |
 | `rename_task(task_id, content=..., expected_fingerprint=..., apply=False, receipt_path=None)` | Explicit reviewed title change only. Fingerprint, private Receipt and readback are required; due, recurrence and completed_count are preserved. CLI: `rename --task-id ID --content NAME --expected-fingerprint HASH`. |
-| `restore_recurring_occurrence(task_id, expected_due=..., occurrence_date=..., expected_fingerprint=..., apply=False, receipt_path=None)` | Explicit recovery of a date-only recurring task to an earlier approved occurrence. Exact old date/fingerprint required. Uses official Sync item_update with the unchanged recurrence rule; verifies the new due, task fields and unchanged completed_count. No completion is performed. General task updates remain unsupported. |
+| `restore_recurring_occurrence(task_id, expected_due=..., occurrence_date=..., expected_fingerprint=..., apply=False, receipt_path=None)` | Explicit recovery of a date-only recurring task to an earlier approved occurrence. Exact old date/fingerprint required. Uses official Sync item_update with the unchanged recurrence rule; verifies the new due, task fields and unchanged completed_count. No completion is performed. |
 
 Consumer completion flow (`megaton_lib.todoist_completion`), shared by the
 consumers that close one task per business operation:
@@ -1206,7 +1421,13 @@ consumers that close one task per business operation:
 Which task, period, wording and receipt folder to use remain consumer policy.
 `TODOIST_EXPECTED_USER_ID`, when set, is enforced as the account guard.
 
-CLI: `python -m megaton_lib.todoist_tasks {list,get,create,complete,verify}`.
+Run `python -m megaton_lib.todoist_tasks` with `list`, `get`, `projects`,
+`completed`, `create`, `complete`, `rename`, `restore-occurrence`, `update`, `label` or `verify`.
+Preview and apply for `update` and `label` require a reviewed fingerprint,
+a confirmed private project and full option names. Apply also requires a
+`.json` Receipt and expected account (`--expected-user-id` or `TODOIST_EXPECTED_USER_ID`).
+All writes use the [Todoist write audit](todoist.md#write-audit) configured by
+`MEGATON_TODOIST_AUDIT_LOG` and require a private Receipt.
 Recovery CLI: `restore-occurrence --task-id ID --expected-due YYYY-MM-DD
 --occurrence-date YYYY-MM-DD --expected-fingerprint HASH`; preview first,
 then the same arguments plus `--apply --receipt PRIVATE_PATH` after approval.
@@ -1442,6 +1663,68 @@ Notes:
 - legacy `*_gspread_*` names such as `open_gspread_spreadsheet()` and
   `overwrite_gspread_worksheet()` remain as compatibility aliases; prefer
   the short names above for new low-level batchUpdate code
+
+### Page Ledger (`megaton_lib.page_ledger`)
+
+Use a values-only worksheet (default `pages`) with lowercase headers in row 1.
+`LEDGER_COLUMNS` defines the standard order:
+`page, lang, title, description, published, group, order, status, notes`.
+Append report-specific columns on the right. Each `(page, lang)` must be unique.
+Language may be blank. Page and language matches are case-sensitive.
+
+| Function | Description |
+|----------|-------------|
+| `normalize_page_ledger(df, *, extra_columns=())` | Check required columns without reordering them. Trim headers, preserve cell text and convert missing values to empty strings. Skip blank rows and reject rows with values but no `page`. |
+| `read_page_ledger(mg, *, sheet_url, sheet_name="pages", extra_columns=())` | Read displayed strings through `fetch_worksheet_values` (the default Sheets render option is `FORMATTED_VALUE`). A header-only sheet yields an empty frame with columns. Missing headers raise `PageLedgerError`. Read errors propagate. |
+| `add_new_pages(ledger, discovered)` | Return the updated ledger and appended rows. Use the first discovery per new key, copy only columns present in the ledger and leave human fields blank. |
+| `fill_blank_cells(ledger, values, *, columns=FILL_COLUMNS)` | Return the updated ledger and a change table (`page, lang, column, value`). Fill only blank metadata for existing keys using the first source row per key. `columns` may name report-specific columns that exist in the ledger. Key and human columns are rejected. |
+| `apply_page_ledger(df, ledger, *, page_col="page", lang_col=None, drop_status=("hide", "old"), unlisted="last")` | Attach `group`, `order`, `status`, `title`, `published` and a boolean `unlisted` flag, filter and sort report rows. |
+| `page_ledger_view(ledger, *, columns, drop_status=("hide", "old"), lang_order=None)` | Build a positional view from a mapping or ordered pairs of output name and source column. Use `None` for a blank column. |
+| `save_page_ledger(mg, *, sheet_url, sheet_name="pages", ledger, original)` | Compare with the required read snapshot. Append new rows and fill empty cells only. Return `False` without writing if nothing changed. |
+| `create_page_ledger(mg, *, sheet_url, sheet_name="pages", ledger)` | Initialize a missing or completely empty worksheet with headers and optional initial rows using `RAW`. Reject any existing content, including headers. |
+
+Reports never rewrite cells entered by people. Keep the frame returned by
+`read_page_ledger` as `original` and pass the new frame from `add_new_pages`
+or `fill_blank_cells` as `ledger`. Displayed strings such as `001`, `1,2`
+and `NaN` remain intact. Only empty strings are eligible for filling.
+Whitespace in an existing cell counts as content.
+
+- The snapshot stores physical row numbers and the last sheet row in
+  `DataFrame.attrs` (`sheet_rows`, `last_row`). Blank gaps stay in place.
+  Before writing, the helper reads the sheet once more and rejects changes
+  to the displayed table or row positions. This check cannot prevent edits
+  between that read and the write. Use a values-only sheet without formulas.
+- Saves reject edits to keys, human fields or populated cells, row deletions,
+  reordering and column changes. Appended rows must leave human fields empty.
+  One `RAW` values batch targets the individual empty cells and the first
+  row after the current data. Text starting with `=` stays literal.
+  Column widths, frozen rows and sorting are untouched.
+- `HUMAN_COLUMNS` are `group, order, status, notes`. Reports never write them.
+  Automatic fills default to `FILL_COLUMNS` (`title, description, published`).
+  Discovery and fill inputs
+  require `page` and default a missing `lang` column to an empty string.
+- `STATUS_VALUES` are blank (include), `hide` and `old`. Comparisons ignore case
+  and surrounding whitespace. The ledger retains the original spelling and spacing. Invalid
+  status or nonnumeric, nonblank order raises `PageLedgerError` with the sheet row.
+  Order is read as displayed, so thousands separators (`1,000`) are accepted.
+- Cells written by reports are `RAW` text: a filled `published` such as
+  `2026-01-05` is a string cell, not a date cell, and numbers are text.
+  Existing cells keep whatever type and format a person gave them. A view
+  produced by `page_ledger_view` and saved through the ordinary sheet save
+  is interpreted by that save (dates become date cells, text starting with
+  `=` becomes a formula).
+- Both report helpers sort by ascending numeric order, then ledger position,
+  with blank orders last. A view with `lang_order=["JP", "EN"]` sorts within
+  each language and places remaining languages together at the end.
+- Without `lang_col`, matching uses page alone and raises `PageLedgerError` if
+  a page has multiple languages. Repeated observations keep input order.
+  Existing report columns keep their names. Prefix each conflicting output
+  with `ledger_` until unique (e.g. `ledger_title`, `ledger_unlisted`).
+  Unknown pages follow all listed rows with blank metadata by default.
+  Use `unlisted="drop"` to omit them or `"error"` to raise `PageLedgerError`.
+- `ExecutionTracker.save_page_ledger(mg, gs_url=..., ledger=..., original=...)`
+  respects the tracker's write switch and records `appended_rows` and
+  `filled_cells` in the `page_ledger` event note after a successful save.
 
 ### Docs Table Helpers (`megaton_lib.docs_sites`)
 
